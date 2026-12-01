@@ -21,7 +21,7 @@ ARG AURCACHE_GIT_DIRTY=
 #
 # Pinned to amd64 and cross-compiled, as the server is: cargo under qemu would
 # turn minutes into an hour.
-FROM --platform=linux/amd64 rust:1.100.0-bookworm AS builder
+FROM --platform=linux/amd64 rust:1.100.1-bookworm AS builder
 ARG LATEST_COMMIT_SHA
 ARG AURCACHE_GIT_TAG
 ARG AURCACHE_GIT_DIRTY
