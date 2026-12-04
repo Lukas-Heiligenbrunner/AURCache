@@ -17,7 +17,7 @@
 # test can generate a fresh throwaway keypair per run and nothing is baked into
 # the image or committed to the repository. The server's key is authorised
 # later, by the test, once it has read it from the server.
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache openssh-server git git-daemon \
     && adduser -D -s /bin/sh git \
