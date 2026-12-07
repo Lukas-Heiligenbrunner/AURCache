@@ -2,8 +2,9 @@
 //!
 //! One OpenPGP key per instance signs every package the repository publishes
 //! and both of its databases, so a client trusts one key, once. It is built to
-//! be a root: an Ed25519 primary key that only certifies, and an Ed25519
-//! subkey under it that signs. Clients trust the primary key.
+//! be a root: an ECDSA P-384 primary key that only certifies, and an ECDSA
+//! P-384 subkey under it that signs. Clients trust the primary key. P-384 is
+//! in the NSA's CNSA 1.0 suite; 256-bit curves and EdDSA are not.
 //!
 //! The server signs with one component key of it, chosen once, when the key
 //! is loaded: its one current signing subkey, or else its primary key if that
@@ -24,16 +25,19 @@ use pgp::composed::{
     ArmorOptions, Deserializable, DetachedSignature, KeyType, SecretKeyParamsBuilder,
     SignedPublicKey, SignedSecretKey, SignedSecretSubKey, SubkeyParamsBuilder,
 };
+use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::hash::HashAlgorithm;
-use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::packet::{Signature, SignatureType, SubpacketData};
 use pgp::ser::Serialize;
 use pgp::types::{
-    Fingerprint, KeyDetails, KeyId, KeyVersion, Password, S2kParams, SecretParams, StringToKey,
-    Timestamp,
+    EcdsaPublicParams, Fingerprint, KeyDetails, KeyId, KeyVersion, Password, PublicParams,
+    S2kParams, SecretParams, StringToKey, Timestamp,
 };
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+
+/// The curve that the server generates keys on.
+const CURVE: ECCCurve = ECCCurve::P384;
 
 /// The key's file name in the server's CA directory, where it is kept unless
 /// `AURCACHE_SIGNING_KEY_FILE` names another.
@@ -43,7 +47,9 @@ pub const KEY_FILE: &str = "signing-key.asc";
 /// what `pacman-key --list-keys` shows beside it.
 const USER_ID: &str = "AURCache repository";
 
-/// What signatures hash with: what GnuPG itself uses with an Ed25519 key.
+/// What signatures hash with. OpenPGP's ECDSA needs a hash at least as long
+/// as the curve, except that P-521 may use SHA-512 (RFC 9580), so SHA-512
+/// suits every curve that rPGP signs with.
 const HASH: HashAlgorithm = HashAlgorithm::Sha512;
 
 /// How many days before a key stops signing the server warns of it -- at
@@ -244,19 +250,20 @@ fn read_passphrase(path: &Path) -> anyhow::Result<String> {
 }
 
 impl InstanceKey {
-    /// A new key: an Ed25519 primary key that certifies, and an Ed25519
-    /// subkey that signs. Both are locked with `passphrase` when there is one.
+    /// A new key: an ECDSA P-384 primary key that certifies, and an ECDSA
+    /// P-384 subkey that signs. Both are locked with `passphrase` when there
+    /// is one.
     pub fn generate(passphrase: Option<&str>) -> anyhow::Result<Self> {
         let mut subkey = SubkeyParamsBuilder::default();
         subkey
             .version(KeyVersion::V4)
-            .key_type(KeyType::Ed25519Legacy)
+            .key_type(KeyType::ECDSA(CURVE))
             .can_sign(true)
             .passphrase(passphrase.map(str::to_string));
         let mut params = SecretKeyParamsBuilder::default();
         params
             .version(KeyVersion::V4)
-            .key_type(KeyType::Ed25519Legacy)
+            .key_type(KeyType::ECDSA(CURVE))
             .can_certify(true)
             .can_sign(false)
             .primary_user_id(USER_ID.to_string())
@@ -317,14 +324,6 @@ impl InstanceKey {
         key.verify_bindings()
             .context("the key's self-signatures do not verify")?;
         let Choice { signer, expires } = choose(&key, now()).map_err(|why| refusal(&key, why))?;
-        if is_rsa(signing_algorithm(&key, signer)) {
-            tracing::warn!(
-                "the repository's signing {} is an RSA key: it signs, but through an RSA \
-                 implementation with a known timing side channel (RUSTSEC-2023-0071); an \
-                 Ed25519 key, which the server generates, has none",
-                describe(&key, signer)
-            );
-        }
         let fingerprint = format!("{:X}", key.primary_key.fingerprint());
         let public_key = SignedPublicKey::from(key.clone())
             .to_armored_string(ArmorOptions::default())
@@ -342,6 +341,22 @@ impl InstanceKey {
             .context("the key does not sign; is its passphrase right?")?;
         if !key.verifies(&probe, b"") {
             bail!("a signature the key made does not verify");
+        }
+        let primary = key.key.primary_key.public_params();
+        let signing = match signer {
+            Signer::Primary => primary,
+            Signer::Subkey(index) => key.key.secret_subkeys[index].key.public_params(),
+        };
+        if let Some(weak) = weak_component(primary, signing) {
+            let (component, weakness) = match weak {
+                WeakComponent::Primary(weakness) => (Signer::Primary, weakness),
+                WeakComponent::Signer(weakness) => (signer, weakness),
+            };
+            tracing::warn!(
+                "the repository's {} {weakness}; replace the key with an ECDSA P-384 one: \
+                 see \"Replacing the key\" in the docs",
+                describe(&key.key, component)
+            );
         }
         if let Some(expiring) = key.expiring() {
             tracing::warn!("{expiring}");
@@ -796,19 +811,98 @@ fn self_signed(mut key: SignedSecretKey) -> SignedSecretKey {
     key
 }
 
-/// The algorithm of the component key `signer` of `key`.
-fn signing_algorithm(key: &SignedSecretKey, signer: Signer) -> PublicKeyAlgorithm {
-    match signer {
-        Signer::Primary => key.primary_key.algorithm(),
-        Signer::Subkey(index) => key.secret_subkeys[index].key.algorithm(),
+/// CNSA 1.0's minimum RSA modulus.
+const MIN_RSA_BITS: usize = 3072;
+
+/// Why a component key of the repository's key is worth replacing, though
+/// the key loads. Displays as what is said of the key, after its name.
+#[derive(Debug, PartialEq, Eq)]
+enum Weakness {
+    /// An RSA key that signs: rPGP signs through the `rsa` crate, which has a
+    /// known timing side channel.
+    Rsa,
+    /// An RSA modulus under [`MIN_RSA_BITS`].
+    ShortRsa { bits: usize },
+    /// DSA, which the NSA does not accept.
+    Dsa,
+    /// EdDSA, which the NSA does not accept.
+    EdDsa,
+    /// ECDSA on a curve other than P-384 or P-521, which the NSA does not
+    /// accept.
+    UnapprovedCurve(ECCCurve),
+}
+
+impl std::fmt::Display for Weakness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rsa => write!(
+                f,
+                "is an RSA key, and the RSA implementation that signs with it has a known \
+                 timing side channel (RUSTSEC-2023-0071)"
+            ),
+            Self::ShortRsa { bits } => write!(
+                f,
+                "is a {bits}-bit RSA key, and the NSA accepts {MIN_RSA_BITS} bits or more"
+            ),
+            Self::Dsa => write!(f, "is a DSA key, which the NSA does not accept"),
+            Self::EdDsa => write!(f, "is an EdDSA key, which the NSA does not accept"),
+            Self::UnapprovedCurve(curve) => write!(
+                f,
+                "is an ECDSA key on {}, and the NSA accepts only P-384 or P-521",
+                curve.name()
+            ),
+        }
     }
 }
 
-fn is_rsa(algorithm: PublicKeyAlgorithm) -> bool {
-    matches!(
-        algorithm,
-        PublicKeyAlgorithm::RSA | PublicKeyAlgorithm::RSASign
-    )
+/// What makes the key `params` worth replacing, if anything, whether or not
+/// it signs.
+fn weakness(params: &PublicParams) -> Option<Weakness> {
+    match params {
+        PublicParams::RSA(rsa) => {
+            let mut mpis = Vec::new();
+            rsa.to_writer(&mut mpis).expect("writing to a Vec");
+            // The modulus comes first, as an MPI: its length in bits, then its bytes.
+            let bits = usize::from(u16::from_be_bytes([mpis[0], mpis[1]]));
+            (bits < MIN_RSA_BITS).then_some(Weakness::ShortRsa { bits })
+        }
+        PublicParams::DSA(_) => Some(Weakness::Dsa),
+        PublicParams::EdDSALegacy(_) | PublicParams::Ed25519(_) | PublicParams::Ed448(_) => {
+            Some(Weakness::EdDsa)
+        }
+        PublicParams::ECDSA(EcdsaPublicParams::P384 { .. } | EcdsaPublicParams::P521 { .. }) => {
+            None
+        }
+        PublicParams::ECDSA(ecdsa) => Some(Weakness::UnapprovedCurve(ecdsa.curve())),
+        // These cannot sign, so a key that has one as its primary key or its
+        // signer fails to load.
+        PublicParams::ECDH(_)
+        | PublicParams::Elgamal(_)
+        | PublicParams::X25519(_)
+        | PublicParams::X448(_)
+        | PublicParams::Unknown { .. } => None,
+    }
+}
+
+/// The weak component key of the repository's key, if any.
+#[derive(Debug, PartialEq, Eq)]
+enum WeakComponent {
+    Primary(Weakness),
+    Signer(Weakness),
+}
+
+/// Which of the primary key `primary` and the signing key `signing` (the
+/// primary key itself, or a subkey) is weak, if either; the primary key when
+/// both are.
+fn weak_component(primary: &PublicParams, signing: &PublicParams) -> Option<WeakComponent> {
+    if let Some(weakness) = weakness(primary) {
+        return Some(WeakComponent::Primary(weakness));
+    }
+    match signing {
+        // The side channel leaks only through signing.
+        PublicParams::RSA(_) => Some(WeakComponent::Signer(Weakness::Rsa)),
+        _ => weakness(signing).map(WeakComponent::Signer),
+    }
 }
 
 /// Whether `sig` carries a key flags subpacket at all.
@@ -849,6 +943,7 @@ fn describe(key: &SignedSecretKey, signer: Signer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pgp::types::{DsaPublicParams, RsaPublicParams};
     use std::process::{Command, Stdio};
 
     /// What a package or a database looks like to the key: bytes.
@@ -892,6 +987,96 @@ mod tests {
             key.public_key()
                 .starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----")
         );
+    }
+
+    /// A generated key is ECDSA P-384 throughout: the primary key that
+    /// clients trust as well as the subkey that signs.
+    #[test]
+    fn a_generated_key_is_p384() {
+        let key = InstanceKey::generate(None).unwrap();
+        let is_p384 = |params: &PublicParams| {
+            matches!(params, PublicParams::ECDSA(EcdsaPublicParams::P384 { .. }))
+        };
+        assert!(is_p384(key.key.primary_key.public_params()));
+        assert_eq!(key.key.secret_subkeys.len(), 1);
+        assert!(is_p384(key.key.secret_subkeys[0].key.public_params()));
+    }
+
+    /// At most one component key is warned about, the primary key first. RSA
+    /// counts against a key that signs whatever its size.
+    #[test]
+    fn one_weak_component_is_named() {
+        let p384 = generated(KeyType::ECDSA(ECCCurve::P384));
+        let ed25519 = generated(KeyType::Ed25519Legacy);
+        let rsa2048 = rsa_params(2048);
+        let rsa3072 = rsa_params(3072);
+
+        assert_eq!(weak_component(&p384, &p384), None);
+        assert_eq!(weak_component(&rsa3072, &p384), None);
+        assert_eq!(
+            weak_component(&rsa2048, &p384),
+            Some(WeakComponent::Primary(Weakness::ShortRsa { bits: 2048 }))
+        );
+        assert_eq!(
+            weak_component(&rsa3072, &rsa3072),
+            Some(WeakComponent::Signer(Weakness::Rsa))
+        );
+        assert_eq!(
+            weak_component(&p384, &rsa2048),
+            Some(WeakComponent::Signer(Weakness::Rsa))
+        );
+        assert_eq!(
+            weak_component(&ed25519, &p384),
+            Some(WeakComponent::Primary(Weakness::EdDsa))
+        );
+        assert_eq!(
+            weak_component(&ed25519, &ed25519),
+            Some(WeakComponent::Primary(Weakness::EdDsa))
+        );
+        assert_eq!(
+            weak_component(&p384, &ed25519),
+            Some(WeakComponent::Signer(Weakness::EdDsa))
+        );
+    }
+
+    /// A fresh public key of type `key_type`.
+    fn generated(key_type: KeyType) -> PublicParams {
+        key_type.generate(rand::thread_rng()).unwrap().0
+    }
+
+    /// An RSA key with a `bits`-bit modulus and the usual exponent, built from
+    /// MPIs: only the modulus size matters, and generating one is slow.
+    fn rsa_params(bits: u16) -> PublicParams {
+        let mut mpis = bits.to_be_bytes().to_vec();
+        mpis.extend(vec![0xff; usize::from(bits / 8)]);
+        mpis.extend([0x00, 0x11, 0x01, 0x00, 0x01]);
+        PublicParams::RSA(RsaPublicParams::try_from_reader(&mpis[..]).unwrap())
+    }
+
+    /// ECDSA on P-384 or P-521 is sound; EdDSA, any other curve, DSA and RSA
+    /// under 3072 bits are each weak.
+    #[test]
+    fn weaknesses_are_told_apart() {
+        assert_eq!(weakness(&generated(KeyType::ECDSA(ECCCurve::P384))), None);
+        assert_eq!(weakness(&generated(KeyType::ECDSA(ECCCurve::P521))), None);
+        for curve in [ECCCurve::P256, ECCCurve::Secp256k1] {
+            assert_eq!(
+                weakness(&generated(KeyType::ECDSA(curve.clone()))),
+                Some(Weakness::UnapprovedCurve(curve))
+            );
+        }
+        for key_type in [KeyType::Ed25519Legacy, KeyType::Ed25519, KeyType::Ed448] {
+            assert_eq!(weakness(&generated(key_type)), Some(Weakness::EdDsa));
+        }
+        assert_eq!(
+            weakness(&rsa_params(2048)),
+            Some(Weakness::ShortRsa { bits: 2048 })
+        );
+        assert_eq!(weakness(&rsa_params(3072)), None);
+        // p = 23, q = 11, g = 4, y = 2, as MPIs: a toy group, as for RSA.
+        let dsa = [0x00, 0x05, 23, 0x00, 0x04, 11, 0x00, 0x03, 4, 0x00, 0x02, 2];
+        let dsa = DsaPublicParams::try_from_reader(&dsa[..]).unwrap();
+        assert_eq!(weakness(&PublicParams::DSA(dsa)), Some(Weakness::Dsa));
     }
 
     /// The key a server creates is the one it loads next time, readable by
@@ -1090,6 +1275,53 @@ mod tests {
         });
     }
 
+    /// A P-384 key that GnuPG made with the commands that the docs give loads
+    /// without a warning, and signs what GnuPG then verifies.
+    #[test]
+    fn a_gnupg_p384_key_loads_unwarned() {
+        with_gnupg(|tmp, gpg| {
+            let made = gpg.unattended(&[
+                "--quick-gen-key",
+                "P-384 <ops@localhost>",
+                "nistp384",
+                "cert",
+                "never",
+            ]);
+            let Some(primary) = made.created() else {
+                eprintln!("skipped: gpg could not make a key ({})", made.stderr);
+                return;
+            };
+            let added = gpg.unattended(&["--quick-add-key", &primary, "nistp384", "sign", "never"]);
+            assert!(
+                added.created_subkey().is_some(),
+                "gpg --quick-add-key: {}",
+                added.stderr
+            );
+            let path = tmp.join("p384.gpg");
+            std::fs::write(&path, gpg.export("--export-secret-keys", &primary, "")).unwrap();
+
+            let key = InstanceKey::load(&path, None).unwrap();
+            assert_eq!(key.signer, Signer::Subkey(0));
+            assert_eq!(key.expires, None);
+            let subkey = key.key.secret_subkeys[0].key.public_params();
+            assert_eq!(
+                weak_component(key.key.primary_key.public_params(), subkey),
+                None
+            );
+            let content = tmp.join("content");
+            std::fs::write(&content, CONTENT).unwrap();
+            let signature = tmp.join("content.sig");
+            std::fs::write(&signature, key.sign_file(&content).unwrap()).unwrap();
+            let verified = gpg.verify([signature.to_str().unwrap(), content.to_str().unwrap()]);
+            assert!(verified.success, "gpg --verify: {}", verified.stderr);
+            assert!(
+                verified.status.contains(key.fingerprint()),
+                "{}",
+                verified.status
+            );
+        });
+    }
+
     /// A supplied key whose first signing subkey has expired -- as GnuPG
     /// keys do, by default -- signs with its one current one, whose
     /// signatures GnuPG accepts.
@@ -1218,12 +1450,12 @@ mod tests {
         let mut subkey = SubkeyParamsBuilder::default();
         subkey
             .version(KeyVersion::V4)
-            .key_type(KeyType::Ed25519Legacy)
+            .key_type(KeyType::ECDSA(CURVE))
             .can_authenticate(true);
         let mut params = SecretKeyParamsBuilder::default();
         params
             .version(KeyVersion::V4)
-            .key_type(KeyType::Ed25519Legacy)
+            .key_type(KeyType::ECDSA(CURVE))
             .can_certify(true)
             .can_sign(false)
             .primary_user_id(USER_ID.to_string())

@@ -118,9 +118,11 @@ starts with signing on, and prints the fingerprint of at every start:
 Repository signing key fingerprint: 3F2A…
 ```
 
-The key is Ed25519: a primary key that clients trust and that only certifies,
-and a subkey under it that does the signing. Workers hold no key; the server
-signs what they upload, as it publishes it.
+The key is ECDSA on the NIST P-384 curve: a primary key that clients trust and
+that only certifies, and a subkey under it that does the signing. P-384 is in
+the NSA's CNSA 1.0 suite; 256-bit curves and EdDSA (Ed25519) are in neither of
+its suites. Workers hold no key; the server signs what they upload, as it
+publishes it.
 
 **What a signature means.** "This AURCache instance published this file" — not
 "this package is safe". AURCache builds whatever the PKGBUILD says, on any
@@ -201,11 +203,16 @@ elsewhere with `AURCACHE_SIGNING_KEY_FILE`.
   subkeys alongside are fine. A key with several current signing subkeys is
   refused: export only the one to sign with (`gpg --export-secret-subkeys
   <subkey fingerprint>!`, the `!` included). A server that does not sign
-  says so when either variable is set. Prefer an Ed25519 key, as the server
-  generates: an RSA key signs too, but through an RSA implementation with a
-  known timing side channel
-  ([RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071)),
-  and the server warns about one.
+  says so when either variable is set. Prefer an ECDSA P-384 key, as the
+  server generates (`gpg --quick-gen-key "<user ID>" nistp384 cert never`
+  and `gpg --quick-add-key <fingerprint> nistp384 sign never`). Other keys
+  sign too, and the server warns once at every start about a weak one,
+  pointing to [Replacing the key](#replacing-the-key): the primary key when
+  it is EdDSA (Ed25519, Ed448), DSA, ECDSA on a curve other than P-384 or
+  P-521, or RSA under 3072 bits, none of which the NSA accepts; otherwise the
+  key that signs, when it is one of those or RSA of any size: the RSA
+  implementation that signs with it has a known timing side channel
+  ([RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071)).
 - **Expiry.** A signing subkey stops signing when it expires or when its
   primary key does, whichever comes first: pacman takes every signature
   under an expired primary key for an expired one, the subkeys' included,
@@ -251,18 +258,6 @@ elsewhere with `AURCACHE_SIGNING_KEY_FILE`.
   `curl -fsSL …/api/repo/key | gpg --import` then
   `gpg --keyserver keyserver.ubuntu.com --send-keys <fingerprint>`.
 
-Rotating the key while the server runs is not supported yet. Replacing it — a
-new file, or a supplied key in place of the generated one — has the server sign
-everything again with the new key at its next start, and a client refuses
-whatever is signed by a key it has not imported. The server serves only the
-key it loaded at `/api/repo/key`, so once it has restarted with the new key,
-import and trust that key on every client from there, as above; until a client
-has, it refuses the repository. To spare clients that, give them the new key's
-public half before the restart, from wherever the key was made
-(`gpg --armor --export <fingerprint>`, never the secret key file). A new
-subkey under the same primary key needs the same import, though the primary
-key's trust carries over.
-
 Turning signing off removes the databases' signatures at the next start, since
 the databases are written unsigned from then on. A package already published
 keeps its signature, beside it and in `repo.db`, as long as it stays
@@ -274,6 +269,42 @@ client that trusts the key can go back to `SigLevel = Optional TrustAll`,
 while one that never trusted it refuses each package still signed until that
 package is published again: trust the key there, or set it to `SigLevel =
 Never` meanwhile.
+
+### Replacing the key
+
+Rotating the key while the server runs is not supported yet; replacing it
+takes a restart. Note the old key's fingerprint first, from the Settings page
+or `GET /api/repo/signing`: both keys carry the same user ID. From its next
+start, the server signs everything again with the new key, and a client
+refuses the repository until it has imported and trusted that key, as in
+[Turning it on](#turning-it-on).
+
+- **A key that the server generated**: move `signing-key.asc` out of the CA
+  directory, unset `AURCACHE_SIGNING_KEY_FILE` if it names the old key,
+  and restart the server, which generates a new ECDSA P-384 key as it did at
+  its first start. Destroy the old file, or keep it offline, never
+  where the server or the repository serves it: clients still trust it.
+- **A key made elsewhere**, which spares clients the gap that a generated
+  key leaves: make it with the two `gpg` commands [above](#the-key) and give
+  clients its public half (`gpg --armor --export <fingerprint>`, never the
+  secret key file). Then point `AURCACHE_SIGNING_KEY_FILE` at its secret
+  (`gpg --export-secret-keys <fingerprint>`), or put the secret in place of
+  `signing-key.asc`, readable only by the server's user, and restart. Lock
+  it with the passphrase that `AURCACHE_SIGNING_KEY_PASSPHRASE_FILE` holds,
+  or with none if that is unset: the server refuses to start with a key that
+  it cannot unlock.
+
+Then stop trusting the old key: pacman accepts a signature by any key that it
+trusts, so until clients stop trusting it, a package or database that it
+signs, forged or replayed, still installs. Wait until the server has signed
+everything again with the new key — the Settings page says every package is
+signed, and `GET /api/repo/signing` reports `"backfilling": false` — then run
+`sudo pacman-key --delete <old fingerprint>` on every client, then
+`sudo pacman -Sy`: the databases that pacman cached are signed by the old
+key. Not before: a client that no longer trusts the old key refuses whatever
+is still signed only by it. A [dump taken with secrets](../cli/maintenance.md)
+before the replacement still holds the old key, and restoring it brings that
+key back, which clients that have deleted it refuse.
 
 ### Limits
 
