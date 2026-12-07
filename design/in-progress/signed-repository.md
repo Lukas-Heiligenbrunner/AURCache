@@ -1,8 +1,9 @@
 # Signed packages and a signed repository
 
 Status: **In progress** (server-side signing of packages and databases, the
-backfill, key publication, CLI and web UI done; rotation, workers verifying,
-a keyring package and a staged rollout open — see [What is left](#what-is-left))
+backfill, key publication, CLI and web UI done; rotation, a keyring package
+and a staged rollout open, and workers taking the repository database from the
+server proposed — see [What is left](#what-is-left))
 · Last updated: 2026-12-07
 
 Upstream issue: Lukas-Heiligenbrunner/AURCache#274 ("Feature: Signed packages &
@@ -558,11 +559,12 @@ A signature is only as useful as the client's way of knowing the key.
 
 Not built. Workers install dependencies from this repository with
 `SigLevel = Never`, over plain HTTP unless the public URL is `https`.
-`design/proposed/worker-repository-database.md` proposes that each worker
-fetch the repository's database from the server over the worker protocol's
-mutual TLS, and install it in the build, so that pacman checks each
-dependency against the checksum that the database lists. That does not
-depend on signing, and protects instances that do not sign too.
+`design/proposed/worker-repository-database.md` proposes that the server
+send the repository's database with each job, over the worker protocol's
+mutual TLS, and that the worker install it in the build, so that pacman
+checks each dependency from this repository against the checksum that the
+database lists. That does not depend on signing, and protects instances that
+do not sign too. The official repositories stay unchecked in builds.
 
 ---
 
@@ -643,8 +645,8 @@ pacman makes of the server's output without workers.
 
 ## What is left
 
-- **Workers verifying** the repository they install dependencies from
-  ([Workers](#workers)).
+- **Workers taking the repository database from the server**, so that
+  builds check what they install from this repository ([Workers](#workers)).
 - **Rotation** as an operation -- a rotate-key command, more than one signing
   subkey and the handover between them, and certifying the new key with the
   old one ([Rotation](#rotation)).
