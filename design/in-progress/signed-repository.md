@@ -557,11 +557,11 @@ A signature is only as useful as the client's way of knowing the key.
 ### Workers
 
 Not built. Workers install dependencies from this repository with
-`SigLevel = Never`; `design/proposed/worker-signature-verification.md`
-proposes how they require the databases' signature whenever the server
-signs. The server signs every platform's databases at start, before any job
-is claimed. The signature then covers every package whose entry has a
-checksum.
+`SigLevel = Never`. `design/proposed/worker-signature-verification.md`
+proposes how they would require the databases' signature whenever the
+server signs. Under that design, the server would sign every platform's
+databases at start, before any job is claimed. The signature would then
+cover every package whose entry has a checksum.
 
 ---
 

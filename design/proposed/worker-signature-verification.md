@@ -23,19 +23,24 @@ Code is cited from upstream/master at `47e5e1c9`, and pacman from git
   it with every registration (`worker.rs:352`). Each worker appends it to the
   `pacman.conf` of every build (`backend/aurcache-worker-core/src/repo.rs:244`).
 - The section points where `AURCACHE_PUBLIC_URL` says, which is plain HTTP
-  unless the operator says otherwise (`worker.rs:77-87`).
-- The job protocol runs over TLS, against the CA that the worker pinned, with
-  the worker's client certificate (`aurcache-worker-core/src/client.rs:290-330`).
-  The server checks that certificate in the TLS handshake
-  (`aurcache-api/src/init.rs:66`, `MutualTls … mandatory(false)`), and the
-  worker routes require it through the `WorkerAuth` guard
-  (`aurcache-api/src/worker.rs:136-178`). So nobody can pass a worker's
-  requests on to the server without the worker's private key.
+  unless the operator says otherwise (`worker.rs:77-87`). An `https` URL with
+  a certificate that the builds trust already closes the transport part of
+  this gap.
+- The job protocol runs over TLS, with the worker's client certificate
+  (`aurcache-worker-core/src/client.rs:290-330`). The server checks that
+  certificate in the TLS handshake (`aurcache-api/src/init.rs:66`,
+  `MutualTls … mandatory(false)`), and the worker routes require it through
+  the `WorkerAuth` guard (`aurcache-api/src/worker.rs:136-178`). So nobody
+  can pass a worker's requests on to the server without the worker's private
+  key. The worker checks the server's certificate against the CA that it
+  pinned, and against the platform's roots too
+  ([Out of scope](#out-of-scope), "The worker's TLS roots").
 
-So someone on the path between a worker and the repository can serve another
-`repo.db` and another dependency. The build installs that dependency as root
-before makepkg runs, and the server then signs whatever the build produced.
-Signing protects clients from that attacker, but not the builds.
+So, over plain HTTP, someone on the path between a worker and the repository
+can serve another `repo.db` and another dependency. The build installs that
+dependency as root before makepkg runs, and the server then signs whatever
+the build produced. Signing protects clients from that attacker, but not the
+builds.
 
 ---
 
@@ -123,14 +128,17 @@ Signing protects clients from that attacker, but not the builds.
 - Then `repo.recover` finishes an update that a restart interrupted. Its
   failure is logged and the server goes on (`main.rs:142-146`).
   `repo.init` creates the databases of a platform that has none, unsigned,
-  and its failure stops the server (`:147-150`). The listeners start later
-  (`:211-218`).
+  and links or removes the databases' signatures. Its failure stops the
+  server (`:147-150`). It is synchronous, and takes no database connection
+  (`aurcache-utils/src/repository.rs:569-600`). The listeners start later
+  (`main.rs:211-218`).
 - Every update signs the databases that it writes: `commit` hands the key to
   the staging (`aurcache-utils/src/repository.rs:375`), which signs each
   database beside it (`:1077-1084`). `Update::rewrite_databases` makes an
   update write a platform's databases as they are (`:316-318`).
   `Repository::begin` takes the lock and first finishes a pending update
-  (`:787-797`, `:809-817`).
+  (`:787-797`, `:809-817`). A plan renames each database, then its
+  signature (`:1021-1028`).
 - `Repository::databases_signed` (`repository.rs:719-741`) tells whether both
   of a platform's databases carry a valid signature by the current key.
 - Every entry that the server writes has a `%SHA256SUM%`
@@ -223,44 +231,47 @@ per repository. So the key cannot be trusted for the instance repository
 alone. It is added and locally signed in a keyring that belongs to one build
 and is thrown away with it:
 
-- **Container workers.** `BuildSpec` gains `repo_key: Option<TrustedKey>`,
-  optional, so interface 1 stays (see [Alternatives](#alternatives)).
-  `spec::for_job` copies it from the job. In the root step, right after
-  `pacman-key --init` and before `pacman -Sy` (`mod.rs:230-232`), the agent
-  writes the armored key to `/etc/aurcache/repo-key.asc`, beside the
-  upgrade's configuration (`mod.rs:68`). It then runs `pacman-key --add` on
-  that file and `pacman-key --lsign-key <fingerprint>`. A failure is
-  `SetupStep::Keyring`. When the spec carries a key, `upgrade()`
-  (`mod.rs:344-347`) runs `pacman -Sy` a second time if the first fails, as
-  the chroot script does ([section 4](#4-failures)).
+- **Container workers.** `BuildSpec` gains `repo_key: Option<TrustedKey>`
+  with `#[serde(default, skip_serializing_if = "Option::is_none")]`, as
+  `ssh` has (`aurcache-build-agent/src/spec.rs:45-46`). So
+  `fixtures/interface-1/spec.json` encodes back unchanged, and interface 1
+  stays (see [Alternatives](#alternatives)). `spec::for_job` copies the key
+  from the job. In the root step, right after `pacman-key --init` and before
+  `pacman -Sy` (`mod.rs:230-232`), the agent writes the armored key to
+  `/etc/aurcache/repo-key.asc`, beside the upgrade's configuration
+  (`mod.rs:68`). It then runs `pacman-key --add` on that file and
+  `pacman-key --lsign-key <fingerprint>`. A failure is `SetupStep::Keyring`.
+  When the spec carries a key, `upgrade()` (`mod.rs:344-347`) runs
+  `pacman -Sy` a second time if the first fails, as the chroot script does
+  ([section 4](#4-failures)).
 - **The chroot worker.** The worker writes the armored key into the job's
   config directory, beside the two `pacman.conf` files. It passes its path as
   `AURCACHE_REPO_KEY` and the fingerprint as `AURCACHE_REPO_FINGERPRINT`;
   both go into `DEVTOOLS_ENV` and into the script's `check_root` list
-  (`patch-makechrootpkg.py:231-237`). When they are set, the patch that syncs
-  the databases (`:302-307`) changes in four ways:
+  (`patch-makechrootpkg.py:231-237`). When they are set, the patch that
+  installs the configurations and syncs the databases (`:283-307`) changes
+  in three ways:
   - The script first checks that `AURCACHE_REPO_FINGERPRINT` is exactly 40
     uppercase hex digits (`[[ $AURCACHE_REPO_FINGERPRINT =~ ^[0-9A-F]{40}$ ]]`),
     and refuses otherwise. So a value from the server reaches no command line
     unchecked.
-  - The `sync-databases` container gets the key file, bound read-only at
-    `/run/aurcache-repo-key.asc`. Its other binds stay the cache binds
-    (`_aurcache_cache_binds`), as for the upgrade and install containers.
-  - `systemd-nspawn` passes no host environment into the container. So the
-    `arch-nspawn` call passes the fingerprint with
-    `--setenv=AURCACHE_REPO_FINGERPRINT=…`; `arch-nspawn` hands its options
-    after the directory to `systemd-nspawn`, as it does `--machine=`
-    (`/usr/bin/arch-nspawn:155`).
-  - It runs a shell instead of `pacman -Sy` alone: `pacman-key --init`,
-    `pacman-key --add /run/aurcache-repo-key.asc`,
-    `pacman-key --lsign-key "$AURCACHE_REPO_FINGERPRINT"`, then `pacman -Sy`,
-    tried twice ([section 4](#4-failures)). `--init` makes a master key only
-    when the copy has none (`/usr/bin/pacman-key:255-256`). No container is
-    added.
+  - It installs the key into the copy at `/etc/aurcache/repo-key.asc`, the
+    path that the agent uses, as it installs the two configurations
+    (`install -Dm644`, `:286-289`), before anything runs in the copy.
+  - The `sync-databases` container runs a shell instead of `pacman -Sy`
+    alone, with the fingerprint as its first argument:
+    `bash -c '…' _ "$AURCACHE_REPO_FINGERPRINT"`. `arch-nspawn` hands what
+    follows the directory to `systemd-nspawn` (`/usr/bin/arch-nspawn:155`),
+    which passes the arguments after the command on to it. The shell runs
+    `pacman-key --init`, `pacman-key --add /etc/aurcache/repo-key.asc`,
+    `pacman-key --lsign-key "$1"`, then `pacman -Sy`, tried twice
+    ([section 4](#4-failures)). `--init` makes a master key only when the
+    copy has none (`/usr/bin/pacman-key:255-256`). No container, bind or
+    environment variable is added.
 
   The two variables are set together, and only with `AURCACHE_PACMAN_CONF`.
   Otherwise the script refuses, as it refuses one of the two configurations
-  without the other (`:283-285`). The worker now relies on the script doing
+  without the other (`:284-285`). The worker relies on the script doing
   this, so `INTERFACE` becomes `"4"` in both places.
 
 The import runs inside the container rather than as
@@ -268,10 +279,11 @@ The import runs inside the container rather than as
 gpg against the copy beyond what `arch-nspawn` already does.
 
 **The chroot worker's later containers.** Each later container up to and
-including the dependency install starts through `arch-nspawn`, which imports the host's
-keyring into the copy's again. That import adds keys, local signatures and
-ownertrust, and removes none (`/usr/bin/arch-nspawn:106-108`). So the local
-signature that the sync made in the copy stays, and the key stays valid.
+including the dependency install starts through `arch-nspawn`, which imports
+the host's keyring into the copy's again. That import adds keys, local
+signatures and ownertrust, and removes none
+(`/usr/bin/arch-nspawn:106-108`). So the local signature that the sync made
+in the copy stays, and the key stays valid.
 `test-sandbox.sh` proves it: its install from the signed database runs after
 those imports ([section 5](#5-tests)).
 
@@ -305,12 +317,16 @@ because pacman fills the bits that a section leaves unset from `[options]`
 operator's `pacman_conf` with `TrustAll` there would otherwise weaken it.
 
 The value is a constant, `VERIFIED_SIGLEVEL`, in `aurcache-worker-core::repo`.
-A helper there, `RepoSection::verified`, writes it into the section's
-`SigLevel` line; `spec::for_job` and `devtools::write_configs` call it. Only
-workers use it, so it is not shared through `aurcache_common::repo`. The
-CLI's `SIGNED_SIGLEVEL` (`aurcache-cli/src/repo.rs:29`) is what a client sets
-once the backfill is complete, which is another rule. The upgrade's
-configuration does not list the repository, so it does not change.
+A method there, `RepoSection::verified(&self) -> RepoSection`, returns a new
+section with that value in its `SigLevel` line. `RepoSection` is built once,
+when the client is, and has no method that changes it
+(`aurcache-worker-core/src/repo.rs:61-137`), so the section that the client
+keeps stays as rendered. `spec::for_job` and `devtools::write_configs` call
+it for a job that carries the key. Only workers use it, so it is not shared
+through `aurcache_common::repo`. The CLI's `SIGNED_SIGLEVEL`
+(`aurcache-cli/src/repo.rs:29`) is what a client sets once the backfill is
+complete, which is another rule. The upgrade's configuration does not list
+the repository, so it does not change.
 
 **Why the database's signature is enough.**
 
@@ -329,41 +345,66 @@ package, or none. An entry without `%SHA256SUM%` is the exception: nothing
 checks its package, under this `SigLevel` as under `Never`
 ([section 4](#4-failures)).
 
-**When a job carries the key: whenever the server signs.** At start, after
-`repo.recover` and `repo.init` and before any listener starts
-(`main.rs:142-150`, `:211-218`), the server calls a new
-`aurcache_utils::signing::sign_databases`. For each platform whose databases
-`databases_signed` finds not signed by the current key, it commits one update
-with `rewrite_databases`, as the backfill's database step does
-(`signing.rs:160-164`). After it, `trusted_key` is the loaded key, with no
-flag. That holds for the life of the process:
+**When a job carries the key: whenever the server signs.** `Repository::init`
+signs the databases too. After it has created what is missing and linked the
+signatures, it finds with `databases_signed` each platform whose databases
+the current key has not signed. It then commits one update that rewrites
+them (`rewrite_databases`), and none when there are none. An update needs
+the database connection, so `init` becomes
+`async fn init(&self, db: &DatabaseConnection)`. The key is in place before
+`init` runs (`main.rs:138-141`, `:147`), and the listeners start after it
+(`:211-218`). A repository that does not sign has nothing to rewrite, so
+`init` does for it what it does today. Tests that need a signing repository
+over unsigned databases leave out its `init`.
+
+After `init`, `trusted_key` is the loaded key, with no flag. That holds for
+the life of the process:
 
 - The key does not change while the server runs, and a restore that brings
   another key takes effect at the next start ([The server](#the-server)).
 - Every update signs the databases that it writes, so no update can leave
   them unsigned.
-- `recover` runs first, so a plan that a restart interrupted, staged under
-  another key or none, is in place before the check. `init` runs first, so a
-  platform that this start created is rewritten too.
+- `recover` runs before `init`, so a plan that a restart interrupted, staged
+  under another key or none, is in place before the check. `init` creates a
+  platform's databases before it checks them, so a platform that this start
+  created is signed too.
 
-A failure of `sign_databases` stops the server, as a key that does not load
-does, and as a failure of `init` does:
+The invariant lives in `Repository`, and not in the order of the calls in
+`main.rs`. The backfill's database step (`signing.rs:160-164`) would find
+every platform signed, and write nothing. So it goes, and its test
+(`a_backfill_signs_databases_nothing_else_would`) becomes a test of `init`.
+A database left apart from its signature while the server runs is the
+plan's to finish, as any update's is ([section 4](#4-failures)).
+
+A failure of the rewrite fails `init`, which stops the server, as a key that
+does not load does:
 
 - Leaving `repo_key` out would need state that something sets later, which is
   what this design does without.
 - Sending the key over databases that are not signed would fail every build
   at sync.
-- What fails the rewrite is a repository that cannot be read or written, or a
-  pending update that cannot be finished, since `begin` finishes it first.
-  Either one fails every publication too. A restart tries again.
 - The cost is that of a key that does not load: the server cannot show what
-  is wrong, so its log must say it.
-- `sign_databases` begins an update only for a platform that needs one. After
-  a restart with the same key it reads the databases and writes nothing, so
-  a pending update that `recover` could not finish stays non-fatal, as today.
+  is wrong, so its log must say it. A restart tries again.
 
-The backfill does not change. Its database step finds each platform's
-databases signed, and writes nothing.
+This can stop a server that starts today:
+
+- **A plan that stopped between a database's rename and its signature's.**
+  The pair does not match, even under the same key. If `recover` cannot
+  finish the plan, `init` begins an update, which tries to finish it first
+  (`repository.rs:787-797`), fails again, and stops the server. Today such a
+  plan fails every publication, but the server runs and serves.
+- **A database that cannot be read, or is corrupt, on one platform.** Reading
+  it fails, or its signature does not match it, so `init` tries to rewrite
+  it, and that fails. This too can happen under the same key. Today it fails
+  only that platform's publications.
+- **No space left on the device** at the first start with signing on, or
+  after a key change, when `init` rewrites every platform's databases. Today
+  the backfill fails, and runs again later.
+
+Any other pending update that `recover` could not finish stays non-fatal, as
+today: with the databases signed, `init` begins no update. The operator docs
+say that a signing server rewrites its unsigned databases at start, and
+refuses to start if it cannot ([section 6](#6-pull-requests)).
 
 | Server state | `backfilling` | Job | Worker |
 |---|---|---|---|
@@ -374,8 +415,8 @@ databases signed, and writes nothing.
 What follows:
 
 - Workers are protected from the first job, during the backfill too. Turning
-  signing on, or replacing the key, costs one update per platform at start.
-  Any other start only reads the databases.
+  signing on, or replacing the key, costs one update at start. Any other
+  start only reads the databases.
 - During a key replacement, packages carry the old key's signatures or the
   new key's until the backfill ends. That does not matter to a worker, which
   checks no package signature.
@@ -406,13 +447,12 @@ build log in every case. Nothing new is needed to carry them.
 Known limitations:
 
 - **The window between a database and its signature.** pacman downloads a
-  database and then its `.sig`, in two requests. A sync gets a database and a
-  signature that do not match when those requests straddle the two renames:
-  both fall between them, or the database's download began before the first
-  rename and the signature's request came after the second
-  (`signed-repository.md`, "The window"). That sync fails. Under `Never`,
-  workers download no database signature (`be_sync.c:210`), so they never
-  see it.
+  database and then its `.sig`, in two requests. Those requests can straddle
+  the two renames: both fall between them, or the database's download began
+  before the first rename and the signature's request came after the second
+  (`signed-repository.md`, "The window"). The sync then gets a database and a
+  signature that do not match, and fails. Under `Never`, workers download no
+  database signature (`be_sync.c:210`), so they never see it.
   - So both kinds of worker run `pacman -Sy` a second time when the first
     fails. pacman downloads a database that failed its check again
     (`be_sync.c:181`), so the second try gets a matching pair. A sync that
@@ -422,9 +462,23 @@ Known limitations:
     rebuilt. A container build would end `Interrupted` and be queued again,
     but that costs a container start and one of its `MAX_ATTEMPTS`
     (`worker_complete.rs:516-522`); the second try costs one `pacman -Sy`.
+- **A database and its signature left apart.** A plan that fails between the
+  two renames while the server runs leaves `repo.db` and its signature
+  mismatched until the plan is finished: by the next update, which finishes
+  it first, or by the publication that retries it
+  (`aurcache-utils/src/publish.rs:50-60`). Until then every worker's sync
+  fails at both tries. Container builds end `Interrupted` and are queued
+  again, up to `MAX_ATTEMPTS`; chroot builds end `Failed`.
 - **A restart under a build.** A build claimed before a restart that
   replaces or drops the key, and that syncs after the server has rewritten
   the database's signature, fails the same way.
+- **Replay.** pacman checks that a database carries a trusted signature, not
+  that it is the latest one. Someone on the path can serve an older genuine
+  `repo.db` with its `.sig`, and the packages that it lists. A build then
+  installs an older version of a dependency, possibly one that was retired
+  on purpose. Over plain HTTP, nothing here stops that; an `https`
+  repository URL does ([Alternatives](#alternatives), "Authenticating the
+  transport").
 - **A tampered dependency is `Failed`**, on every worker, so the build is not
   retried. The agent cannot tell a checksum refusal from a missing package
   without reading pacman's output, and the chroot worker cannot tell it from
@@ -445,11 +499,11 @@ Regressions go into the existing suites.
   (`worker_protocol.rs:255`, `:338-350`). The existing fixtures do not
   change.
 - `aurcache-utils`: `Repository::trusted_key` is `None` for a repository
-  that does not sign, and the key for one that does (`repository.rs` tests).
-  `sign_databases` signs unsigned databases and another key's, and writes
-  nothing when they are signed, even with a pending update that cannot be
-  finished (`signing.rs` tests). `descriptor` copies the key into the job
-  (`job_descriptor.rs` tests).
+  that does not sign, and the key for one that does. `init` signs unsigned
+  databases and another key's. It writes nothing when they are signed, even
+  with a pending update that cannot be finished, and nothing for a
+  repository that does not sign (`repository.rs` tests). `descriptor` copies
+  the key into the job (`job_descriptor.rs` tests).
 - `aurcache-worker-core::repo`: `RepoSection::verified` writes
   `VERIFIED_SIGLEVEL` into the `SigLevel` line, adds one when the section has
   none, and leaves the `Server` line and the section name alone.
@@ -459,16 +513,19 @@ Regressions go into the existing suites.
   with `repo_key`, beside `fixtures/interface-1/spec.json`, which does not
   change.
 - `aurcache-worker`: `INTERFACE` is `"4"` in both places (`build.rs:227`
-  already checks that they agree), and `DEVTOOLS_ENV` carries the two new
-  variables.
+  already checks that they agree), `DEVTOOLS_ENV` carries the two new
+  variables, and `devtools::write_configs` writes the key file and a
+  verified section for a job with a key.
 - `scripts/test-build-agent.sh`: the repository that stands for AURCache's
   (`thief`, leg 2) has its database signed with a throwaway P-384 key, and
   leg 2 gets `repo_key` and a verified section, so it proves that a
-  dependency from a signed database installs. Two new legs stop before
-  makepkg, so they are cheap. One serves a dependency whose bytes are not
-  the ones that the database describes, and must end in
-  `Setup { Dependencies }`. One serves an unsigned `repo.db`, and must end in
-  `Setup { Sync }` after both tries.
+  dependency from a signed database installs. Leg 4, the arm64 container
+  with the x86_64 agent (`test-build-agent.sh:28-29`), gets that repository
+  and `repo_key` too, so the import and the verified sync run under
+  emulation. Two new legs stop before makepkg, so they are cheap. One serves
+  a dependency whose bytes are not the ones that the database describes, and
+  must end in `Setup { Dependencies }`. One serves an unsigned `repo.db`, and
+  must end in `Setup { Sync }` after both tries.
 - `scripts/test-sandbox.sh`: its local repository (`file:///srv/aurcache`,
   `test-sandbox.sh:172`) has its database signed the same way, and the
   patched script is run with `AURCACHE_REPO_KEY`. It must install a
@@ -486,12 +543,13 @@ How the test databases are signed is the implementer's choice: `gpg` and
 `scripts/test-signed-repo.sh` (`aurcache-utils/tests/signed_repository.rs`),
 which signs with the server's own code.
 
-**End to end, with a real signing server.** One suite for each PR that
-changes a worker:
+**End to end.** The two nightly suites split: the kind suite runs with a
+signing server, and `test-e2e.sh` stays unsigned, so the default
+configuration keeps a nightly run from end to end.
 
 - PR 1 needs none: workers ignore the field. `test-frontend.sh` already
   starts its server with `AURCACHE_SIGN=true` (`scripts/test-frontend.sh:122`)
-  on every push, so `sign_databases` runs there over new, unsigned databases.
+  on every push, so `init` rewrites new, unsigned databases there.
 - PR 2: the kind suite, with its server signing (`AURCACHE_SIGN` in
   `tests/e2e/topologies/kube/server.yaml`). Its `build` leg and its
   `repository` leg, where `kube-e2e-app` builds against `kube-e2e-dep` from
@@ -501,24 +559,41 @@ changes a worker:
   `run-e2e-kube` label. `test-e2e-hybrid.sh`, which AGENTS.md asks for on
   changes to the agent, runs once by hand, unchanged: its server does not
   sign, so it checks that a job without a key builds as before.
-- PR 3: `test-e2e.sh`, with its server signing (`AURCACHE_SIGN` in
-  `compose/docker-compose.e2e.yaml`). Its chroot worker then requires the
-  signed database at sync. Its client install trusts the key and requires
-  signatures when the server signs (`validate`, `scripts/test-e2e.sh:180-206`,
-  which uses `Optional TrustAll` today). That is the "Signing in
-  `test-e2e.sh`" item of `signed-repository.md`. Its package, `hello`, has
-  no dependency from the instance repository. For the chroot worker, the
-  dependency chain against a signed database is `test-sandbox.sh`'s.
+- PR 3: `test-e2e.sh` gains `E2E_SIGN=1`, which sets `AURCACHE_SIGN` on its
+  server (`compose/docker-compose.e2e.yaml`). Its chroot worker then requires
+  the signed database at sync. Its client install trusts the key and
+  requires signatures (`validate`, `scripts/test-e2e.sh:180-206`, which uses
+  `Optional TrustAll` today). That is the "Signing in `test-e2e.sh`" item of
+  `signed-repository.md`. The PR runs it once by hand with `E2E_SIGN=1`; the
+  nightly run leaves it unset.
+
+The gap that remains is the chroot worker's. No nightly run puts it under a
+signing server, and no suite runs it through a dependency chain against a
+database that a running server signed: `hello` has no dependency from the
+instance repository. The chain against a signed database is
+`test-sandbox.sh`'s, on every push. `aurcache-worker`'s unit tests cover
+what the worker hands the script.
 
 ### 6. Pull requests
 
 Each one builds and passes its tests alone.
 
 1. **The field and the server.** `TrustedKey` and `JobDescriptor::repo_key`
-   in `aurcache-common`, with the fixture; `sign_databases` at start, and
-   `Repository::trusted_key`; `descriptor` and `claim_job`. Docs: the row for
-   `repo_key` in `docs/docs/workers/protocol.md`. Workers ignore the field,
-   so nothing changes for builds yet.
+   in `aurcache-common`, with the fixture; the rewrite in `Repository::init`,
+   and the backfill's database step gone; `Repository::trusted_key`;
+   `descriptor` and `claim_job`. Docs:
+   - in `docs/docs/workers/protocol.md`, a `repo_key` bullet among the job's
+     fields (`:127-160`). It says what a worker does with the key, for
+     people who write workers elsewhere: import it into a keyring that
+     belongs to the build alone, sign it locally, and require the database's
+     signature with `PackageNever DatabaseRequired TrustedOnly`;
+   - in `docs/docs/Configuration/pacman-repo.md`, under "Turning it on", that
+     a signing server rewrites its unsigned databases at start, and refuses
+     to start if it cannot;
+   - in `design/in-progress/signed-repository.md`, the "Startup order"
+     paragraph (`:365-368`): `init` signs the databases too.
+
+   Workers ignore the field, so nothing changes for builds yet.
 2. **The container workers.** `VERIFIED_SIGLEVEL` and
    `RepoSection::verified`, `BuildSpec::repo_key` and its fixture,
    `spec::for_job`, the agent's import and second sync in the root step, the
@@ -537,7 +612,7 @@ Each one builds and passes its tests alone.
    The Docker, Kubernetes and hybrid workers all verify from here.
 3. **The chroot worker.** The patch change and `INTERFACE = "4"`, the key
    file and the two variables, the `test-sandbox.sh` checks, and
-   `test-e2e.sh`'s signing server. It uses the helper from 2, so it goes
+   `test-e2e.sh`'s `E2E_SIGN`. It uses the helper from 2, so it goes
    after it. Docs: the workers bullet in `pacman-repo.md` says what every
    worker checks, and that a package whose entry has no `%SHA256SUM%` is not
    checked. The "Workers hold no key" sentence (`:124-125`) is about signing
@@ -582,6 +657,60 @@ Each one builds and passes its tests alone.
 
 ## Alternatives
 
+**Authenticating the transport.** The server would serve the repository on
+the worker listener too, over the TLS that the job protocol uses; a route is
+allowed within protocol 1. The worker would point the build's `Server` line
+at it, and add its pinned CA to the build's trust store. An `https`
+`AURCACHE_PUBLIC_URL` with a public certificate is a variant of this that
+AURCache does not have to build ([The gap](#the-gap)).
+
+What it gains:
+
+- It protects instances that do not sign. `AURCACHE_SIGN` is opt-in, and
+  this design leaves those instances as they are.
+- It stops replay ([section 4](#4-failures)): the build talks to the server
+  itself.
+- It has no window between a database and its signature, and no database
+  left apart from its signature, since no build checks one.
+- It needs no rewrite at start, so none of the ways in which that rewrite can
+  stop a server ([section 3](#3-siglevel-and-when-a-job-carries-the-key)).
+
+What it costs:
+
+- Every build has to reach the worker listener, and builds are kept off it on
+  purpose: `POST /worker/register` answers without a client certificate
+  (`aurcache-api/src/worker.rs:277`, `init.rs:47-49`), so a build could file
+  a registration. The Kubernetes worker's NetworkPolicy lets a build reach
+  the repository, and "never the worker port"
+  (`kubernetes/kube-worker/networkpolicy.yaml:40-52`). It works by port, so
+  it cannot open that port to pacman and not to makepkg. The chroot worker's
+  firewall accepts the `host:port` of each `Server` line of the build's
+  `pacman.conf` before it refuses the server's hosts, and it matches every
+  container of the build by its cgroup
+  (`aurcache-worker/src/build_firewall.rs:12-21`, `:30-35`). So a `Server`
+  line on the worker listener opens it to the whole build. Only the Docker
+  worker loses nothing: by default, its builds reach that port already
+  (`docs/docs/workers/docker.md:144-150`). A TLS listener of its own for the
+  repository would avoid this, at the cost of another port, its certificate's
+  names, and a rule for it in each policy.
+- The CA goes into the trust store of each build, as root, before the sync.
+  makepkg's downloads then trust it too. That gives the server nothing that
+  it does not have already, since it writes the build's `pacman.conf`.
+- The worker rewrites the `Server` line. A worker can reach the repository at
+  another address than the server's, which is what `AURCACHE_REPO_HOST` and
+  `AURCACHE_REPO_URL` are for (`aurcache-worker-core/src/repo.rs:70-81`);
+  the build would need to reach the worker listener's address instead, with
+  a name that its certificate lists (`AURCACHE_TLS_SANS`).
+- The server serves package traffic on the worker listener, through its own
+  TLS. In the Kubernetes deployment, nginx serves the repository today.
+
+Where an `https` public URL is available, it is the better protection, and
+it needs nothing from this doc. Built into AURCache, it would open the worker
+protocol to builds on two of the three kinds of worker, or need a third
+listener. Signing protects against a forged dependency without either, on
+every instance that signs. Not adopted; a TLS listener for the repository,
+for instances that do not sign, would be a design of its own.
+
 **`Required`, once the backfill is complete.** Workers would use
 `PackageRequired DatabaseRequired`, as clients do once the backfill ends
 (`aurcache-cli/src/repo.rs:161`), and a job would carry the key only after a
@@ -601,11 +730,7 @@ and jobs claimed before the first run get no key. The rewrite at start gives
 the same guarantee before any job is claimed, without state. The gate could
 also wait for every entry to carry a checksum. That protects nothing: with
 the gate shut, every build uses `Never`, and with it open, such an entry
-installs unchecked either way (`be_package.c:317-329`). And it could keep the
-gate shut until a restart: an entry with neither a checksum nor a file is
-`Unsignable::Missing`, which does not keep the backfill going
-(`signing.rs:104-108`, `:203-213`), so the backfill ends complete and does
-not run again in that process (`signing_backfill.rs:42-46`).
+installs unchecked either way (`be_package.c:317-329`).
 
 **Leaving `repo_key` out when the rewrite at start fails.** The server would
 start, and builds would use `Never`. That needs the flag that the design
