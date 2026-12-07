@@ -1,9 +1,10 @@
 # Signed packages and a signed repository
 
 Status: **In progress** (server-side signing of packages and databases, the
-backfill, key publication, CLI and web UI done; rotation, a keyring package
-and a staged rollout open, and workers taking the repository database from the
-server proposed — see [What is left](#what-is-left))
+backfill, key publication, CLI and web UI are done; rotation, a keyring
+package and a staged rollout are open; a separate design proposes that
+workers take the repository database from the server — see
+[What is left](#what-is-left))
 · Last updated: 2026-12-07
 
 Upstream issue: Lukas-Heiligenbrunner/AURCache#274 ("Feature: Signed packages &
@@ -564,9 +565,8 @@ send the repository's database with each job, over the worker protocol's
 mutual TLS, and that the worker install it in the build, so that pacman
 checks each dependency from this repository against the checksum that the
 database lists. That does not depend on signing, and protects instances that
-do not sign too. It protects against an attacker on the path to this
-repository only: the official repositories stay unchecked in builds, and an
-attacker on a mirror path can still shadow a dependency from this one.
+do not sign too. It covers the path to this repository, not the official
+repositories.
 
 ---
 
