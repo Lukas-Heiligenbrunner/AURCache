@@ -558,7 +558,8 @@ A signature is only as useful as the client's way of knowing the key.
 
 Not built. Workers install dependencies from this repository with
 `SigLevel = Never`; `design/proposed/worker-signature-verification.md`
-proposes how they require its signatures once the backfill has finished.
+proposes how they require the databases' signature, which covers every
+package through its checksum, once the databases are signed.
 
 ---
 
