@@ -3,7 +3,7 @@
 Status: **In progress** (server-side signing of packages and databases, the
 backfill, key publication, CLI and web UI done; rotation, workers verifying,
 a keyring package and a staged rollout open — see [What is left](#what-is-left))
-· Last updated: 2026-11-21
+· Last updated: 2026-12-07
 
 Upstream issue: Lukas-Heiligenbrunner/AURCache#274 ("Feature: Signed packages &
 repo"). It asks for three things:
@@ -557,12 +557,8 @@ A signature is only as useful as the client's way of knowing the key.
 ### Workers
 
 Not built. Workers install dependencies from this repository with
-`SigLevel = Never`, both in the job's `pacman.conf` and in the worker
-template. The job config should carry the fingerprint, and the worker import
-the key into the chroot's keyring and require signatures from the repository.
-That closes the same man-in-the-middle gap for the build pipeline. It touches
-the worker protocol (an optional field) and every worker kind, so it is its
-own change.
+`SigLevel = Never`; `design/proposed/worker-signature-verification.md`
+proposes how they require its signatures once the backfill has finished.
 
 ---
 
