@@ -558,8 +558,10 @@ A signature is only as useful as the client's way of knowing the key.
 
 Not built. Workers install dependencies from this repository with
 `SigLevel = Never`; `design/proposed/worker-signature-verification.md`
-proposes how they require the databases' signature, which covers every
-package through its checksum, once the databases are signed.
+proposes how they require the databases' signature whenever the server
+signs. The server signs every platform's databases at start, before any job
+is claimed. The signature then covers every package whose entry has a
+checksum.
 
 ---
 
@@ -650,7 +652,8 @@ pacman makes of the server's output without workers.
 - **A staged rollout**: a mode that creates and publishes the key without
   signing yet, so clients can trust it before signatures appear and nobody
   sees the refusal described under [Turning it on](#turning-it-on).
-- **Signing in `test-e2e.sh`**.
+- **Signing in `test-e2e.sh`**, planned with the chroot worker's
+  verification (`worker-signature-verification.md`, "Tests").
 - **Per-worker keys**, certified by the instance key, once there is a
   keyring package.
 
