@@ -2,7 +2,9 @@
 //!
 //! `SSL_CERT_FILE` stands in for the platform's roots, so the test needs no
 //! network and no particular host store. It is the only test in this binary
-//! because it sets that variable for the whole process.
+//! because it sets that variable for the whole process. Linux only: elsewhere
+//! the platform verifier ignores `SSL_CERT_FILE`.
+#![cfg(target_os = "linux")]
 
 use aurcache_ca::{Ca, ServerCert};
 use aurcache_worker_core::client::WorkerClient;
