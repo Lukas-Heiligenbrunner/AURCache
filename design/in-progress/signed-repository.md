@@ -564,7 +564,9 @@ send the repository's database with each job, over the worker protocol's
 mutual TLS, and that the worker install it in the build, so that pacman
 checks each dependency from this repository against the checksum that the
 database lists. That does not depend on signing, and protects instances that
-do not sign too. The official repositories stay unchecked in builds.
+do not sign too. It protects against an attacker on the path to this
+repository only: the official repositories stay unchecked in builds, and an
+attacker on a mirror path can still shadow a dependency from this one.
 
 ---
 
