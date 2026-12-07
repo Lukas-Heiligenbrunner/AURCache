@@ -148,8 +148,8 @@ the file, so the extra signature adds little.
 
 - The first cut is the instance key, which is what the issue asks for and
   what clients can use today.
-- The instance key is built as the **root** from the start: an Ed25519
-  primary key that only certifies, and an Ed25519 subkey under it that
+- The instance key is built as the **root** from the start: an ECDSA P-384
+  primary key that only certifies, and an ECDSA P-384 subkey under it that
   signs. Per-worker keys can be added later as keys the root certifies, and
   clients that trusted the root keep working. (Built: a generated key is
   `[C]` + `[S]`, and the unit tests check that GnuPG gives the subkey's
@@ -184,9 +184,18 @@ Sequoia was the alternative. It is LGPL, a change of licensing posture for an
 MIT-licensed binary, and its crypto backends (Nettle by default, or OpenSSL)
 are C libraries the armv7 and aarch64 cross builds would have to provide.
 
-The keys are **v4, algorithm 22** (rPGP's `Ed25519Legacy`, what GnuPG calls
-`ed25519`), not RFC 9580's Ed25519 (algorithm 27): GnuPG 2.4, which pacman
-verifies through, does not read the latter.
+The keys are **v4 ECDSA on NIST P-384** (algorithm 19, what GnuPG calls
+`nistp384`), with SHA-512 signatures. P-384 is in CNSA 1.0, which the NSA
+accepts during the move to CNSA 2.0, whose signatures are ML-DSA, LMS and
+XMSS. The NSA's "Immediate Actions to Push Toward Post-Quantum" (2026-12-02)
+accepts ECDSA on P-384 or P-521 only, lists DSA and EdDSA as not approved,
+and asks to re-sign software that uses them. Not RSA, for the timing side
+channel below; not ML-DSA, which rPGP has behind its `pqc` feature but
+GnuPG 2.4, which pacman verifies through, cannot verify. A supplied key
+loads with one warning, pointing to replacing the key, when its primary key
+is DSA, EdDSA, ECDSA on a curve other than P-384 or P-521, or RSA under
+3072 bits (CNSA 1.0's minimum); otherwise when the key that signs is one of
+those, or RSA of any size, since the side channel needs signing.
 
 **Verified** (the spike the proposal asked for):
 
@@ -195,8 +204,9 @@ verifies through, does not read the latter.
   key), see a tampered file give `BADSIG`, then do what `pacman-key --init`
   and `--lsign-key` do and see the subkey's signature reach full validity.
   They skip, saying so, where `gpg` is not installed. A second test loads keys
-  `gpg --quick-gen-key` made and `--export-secret-keys` exported, with and
-  without a passphrase.
+  that `gpg --quick-gen-key` made and `--export-secret-keys` exported, with
+  and without a passphrase, and a third loads a P-384 key made with the
+  commands that the docs give, without a warning.
 - `scripts/test-signed-repo.sh` runs pacman 7.1 in an Arch container against
   a repository written by the server's code: `SigLevel = Required` installs a
   backfilled package and one published signed; a re-compressed `repo.db` is
@@ -302,7 +312,7 @@ keys GnuPG made run again with new keys when they hit one
 
 RSA keys sign through the `rsa` crate, which `pgp` brings and which has an
 unfixed timing side channel (RUSTSEC-2023-0071); the server warns about an
-RSA signer, and the docs recommend Ed25519, which it generates.
+RSA signer, and the docs recommend P-384, which it generates.
 
 A passphrase protects the file only from someone who cannot also read the
 passphrase, and the server reads it at every publish. It is optional
@@ -570,10 +580,10 @@ whatever a key they have not imported signed, and the server serves only the
 key it loaded (`/api/repo/key`): clients import and trust the new key from
 there once the server has restarted with it, and refuse the repository until
 they have -- unless they were given its public half beforehand, from
-wherever it was made. A new subkey under the same primary key needs the
-same: clients already trust the primary key, but have to import the key
-again to know the subkey. During that backfill `repo.db` lists a mix of old and new signatures
+wherever it was made. During that backfill `repo.db` lists a mix of old and new signatures
 (batches), which only matters to a client that trusts one of the two keys.
+Once it has finished, clients remove the old key, which pacman otherwise
+still accepts signatures from.
 
 Still to build, as a follow-up: `aurcli repo rotate-key` (admin-only, with a
 warning), which generates the new key or subkey, certifies it with the old
@@ -663,5 +673,5 @@ pacman makes of the server's output without workers.
 - Is a staged rollout worth a third value of `AURCACHE_SIGN` (say, `key`),
   or is "trust the key right after turning it on" enough for the instances
   this serves?
-- Resolved: rPGP's Ed25519 output is accepted by GnuPG 2.4 and pacman 7.1
-  (v4, algorithm 22). The backfill runs automatically.
+- Resolved: rPGP's ECDSA P-384 output is accepted by GnuPG 2.4 and pacman
+  7.1 (v4, algorithm 19). The backfill runs automatically.
