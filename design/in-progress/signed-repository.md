@@ -531,10 +531,11 @@ A signature is only as useful as the client's way of knowing the key.
   carried the same once, which only doubled what a client has to ask and
   fall back between. **Finding:** dropped before any release had it.
 - **`aurcli repo config`** (built; see the pacman repository docs) prints
-  `SigLevel = Required` and the two
-  commands (`curl … | sudo pacman-key --add -`, `sudo pacman-key --lsign-key
-  <fpr>`) when the instance signs and has finished backfilling, and keeps
-  `Optional TrustAll` — still printing the commands — while it has not.
+  `SigLevel = Required` and the two commands of `KeyTrustCommands` (add the
+  served key only if gpg lists it as the reported key alone, then `sudo
+  pacman-key --lsign-key <fpr>`) when the instance signs and has finished
+  backfilling, and keeps `Optional TrustAll` — still printing the commands —
+  while it has not.
   `--install` trusts the key *before* writing the stanza, after showing the
   fingerprint and asking (`sudo` unless root); without a terminal it does not
   ask, prints the commands, and writes no section unless `--siglevel` is

@@ -44,16 +44,16 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
 clap_complete = "4.6"
-# Without the default `editor` prompt, which the CLI does not use and which
-# brings tempfile along.
+# Without the default `editor` prompt, which the CLI does not use.
 dialoguer = { version = "0.12.0", default-features = false, features = ["password"] }
 dirs = "7.0"
 getrandom = "0.4"
+# A throwaway home for the gpg that reads a served key before it is trusted.
+tempfile.workspace = true
 unicode-width = "0.2"
 
 [dev-dependencies]
 wiremock = "0.6"
-tempfile.workspace = true
 # Only `YamlLoader` on UTF-8 text: the default `encoding` feature pins
 # encoding_rs to one exact release, holding back the copy reqwest and multer
 # share.

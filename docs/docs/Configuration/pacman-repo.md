@@ -88,6 +88,14 @@ prints the commands and writes no new section, since pacman would refuse it
 until the key is trusted; pass `--siglevel` to write it regardless. A section
 already in `pacman.conf` is left as it is, its `SigLevel` included.
 
+Before adding the key, `--install` reads what the server serves with
+`gpg --show-keys`, and adds nothing unless it holds exactly one primary key and
+that key has the reported fingerprint; the commands that it prints for trusting
+the key by hand check the same. Without that check,
+`pacman-key --lsign-key` would trust another key that merely carries the
+reported one as a subkey. A served secret key is refused too: a server never
+serves one unless its key has leaked.
+
 `--offline` asks nothing, so it writes `SigLevel = Optional TrustAll` and
 trusts no key; against a signed repository, trust it by hand
 ([Turning it on](#turning-it-on)).
@@ -136,12 +144,18 @@ directory without running the server, and a stale or swapped `repo.db`.
 
 1. Set `AURCACHE_SIGN=true` on the server and restart it.
 2. On every client, trust the key: `aurcli repo config --install`, or by hand,
-   comparing the fingerprint with the one the server logs or the Settings page
-   shows:
+   with the fingerprint that the server logs or the Settings page shows. The
+   first command adds the key only if the server serves that key and no other
+   (see [Let the CLI fill it in](#let-the-cli-fill-it-in)), and leaves
+   `aurcache-key.asc` in the current directory:
 
    ```bash
-   curl -fsSL http://<server_ip>:8080/api/repo/key | sudo pacman-key --add -
-   sudo pacman-key --lsign-key <fingerprint>
+   curl -fsSL http://<server_ip>:8080/api/repo/key -o aurcache-key.asc &&
+     gpg --show-keys --with-colons aurcache-key.asc |
+     awk -F: -v f=<fingerprint> '/^pub:/{n++;p=1} /^sub:/{p=0} /^(sec|ssb):/{s=1}
+       p&&/^fpr:/{ok=toupper($10)==toupper(f);p=0} END{exit !(n==1&&ok&&!s)}' &&
+     sudo pacman-key --add aurcache-key.asc &&
+     sudo pacman-key --lsign-key <fingerprint>
    ```
 
 3. Once the server has signed what it published before (below:
@@ -228,8 +242,8 @@ elsewhere with `AURCACHE_SIGNING_KEY_FILE`.
   primary key (`gpg --quick-set-expire`) changes the public key, and pacman
   checks a signature against the key as it imported it: give the server the
   extended key's file and restart it, then have every client import the key
-  again *before* the old expiry
-  (`curl -fsSL …/api/repo/key | sudo pacman-key --add -`) — the server serves
+  again *before* the old expiry (the first command under
+  [Turning it on](#turning-it-on)) — the server serves
   the key it loaded, and the copy clients hold verifies what it signs until
   the old expiry.
 - Some unprotected Ed25519 keys GnuPG exports — about one in 256 — are

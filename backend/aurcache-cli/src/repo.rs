@@ -7,7 +7,7 @@
 //! block with nothing left to substitute.
 
 use crate::url::{is_loopback, scheme_from_url};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use aurcache_common::api::repo::{RepoInfo, SigningInfo};
 use aurcache_common::ports::AURCACHE_REPO_PORT;
 use aurcache_common::repo::KeyTrustCommands;
@@ -147,6 +147,7 @@ pub fn repo_config(
         (None, Some(published)) => server_url_from_public(published, api_url)?,
         (port, _) => repo_server_url(api_url, port.unwrap_or(AURCACHE_REPO_PORT))?,
     };
+    check_server_url(&server)?;
     let key = signing
         .map(|signing| RepoKey::new(signing, api_url))
         .transpose()?;
@@ -171,6 +172,17 @@ pub fn repo_config(
         block,
         key,
     })
+}
+
+/// Refuse a `Server` value that pacman would not read as one URL. The host,
+/// port and path may come from the server, and a line break there would add a
+/// section or an option of its choosing to `pacman.conf`.
+fn check_server_url(server: &str) -> Result<()> {
+    ensure!(
+        !server.contains(|c: char| c.is_control() || c.is_whitespace()),
+        "refusing the repository URL {server:?}: it holds whitespace or a control character"
+    );
+    Ok(())
 }
 
 /// The system pacman configuration, which is where a stanza has to end up.
@@ -313,7 +325,7 @@ pub fn print_trust_instructions(name: &str, key: &RepoKey) {
         key.fingerprint()
     );
     let commands = KeyTrustCommands::new(&key.url, key.fingerprint());
-    eprintln!("  {}\n  {}", commands.add, commands.lsign);
+    eprintln!("  {} &&\n  {}", commands.add, commands.lsign);
 }
 
 /// On stderr, while the server is still signing what it published before
@@ -344,9 +356,9 @@ pub enum KeyTrust {
 }
 
 /// Add the served key to pacman's keyring and lsign it by the reported
-/// fingerprint, as root. A served key that is not that one is added but not
-/// lsigned, so this fails.
+/// fingerprint, as root, if `armored` holds that key and no other.
 pub fn trust_key(armored: &str, key: &RepoKey) -> Result<()> {
+    check_key_listing(&list_keys(armored)?, key.fingerprint())?;
     let mut add = as_root("pacman-key");
     add.args(["--add", "-"]);
     if !run_with_input(&mut add, armored.as_bytes())
@@ -360,12 +372,108 @@ pub fn trust_key(armored: &str, key: &RepoKey) -> Result<()> {
         .status()
         .map_err(spawn_error)?;
     if !signed.success() {
-        bail!(
-            "pacman-key --lsign-key {} failed; is that the key the server served?",
-            key.fingerprint()
-        );
+        bail!("pacman-key --lsign-key {} failed", key.fingerprint());
     }
     Ok(())
+}
+
+/// The keys in `armored`, as `gpg --show-keys --with-colons` lists them.
+///
+/// Run as the user, in a home of its own that is removed afterwards, so it
+/// reads no configuration and touches no keyring of anyone's. Without
+/// `--no-autostart`, a secret key in `armored` would start a gpg-agent there.
+fn list_keys(armored: &str) -> Result<String> {
+    let home = tempfile::tempdir().context("failed to create a home for gpg")?;
+    // Not on stdin: gpg lists as it reads, so it would stall on a full stdout
+    // while a large blob is still being written to it.
+    let served = home.path().join("served.asc");
+    fs::write(&served, armored).context("failed to write the served key for gpg")?;
+    let output = Command::new("gpg")
+        .arg("--homedir")
+        .arg(home.path())
+        .args([
+            "--batch",
+            "--quiet",
+            "--no-options",
+            "--no-autostart",
+            "--with-colons",
+            "--show-keys",
+        ])
+        .arg(&served)
+        .output()
+        .map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                anyhow!("cannot run gpg to read the served key; is gnupg installed?")
+            } else {
+                anyhow::Error::new(e).context("failed to run gpg")
+            }
+        })?;
+    if !output.status.success() {
+        bail!(
+            "gpg could not read the served key: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    // Lossy: a user ID need not be UTF-8, and only ASCII fields are read.
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Refuse a `gpg --with-colons` listing unless it holds exactly one primary
+/// key, and that key is `reported`.
+///
+/// `pacman-key --lsign-key` signs the primary key of whichever block holds a
+/// key with that fingerprint, subkeys included: a served key that carries the
+/// reported one as a subkey would otherwise be trusted in its place. A
+/// primary key is a `pub` record, and its fingerprint the first `fpr` record
+/// before the next key's record (a designated revoker's `rvk` may come
+/// between). A server serves no secret key (`sec`, `ssb`) unless it leaked.
+fn check_key_listing(listing: &str, reported: &str) -> Result<()> {
+    let mut records = listing.lines().peekable();
+    let mut primaries = Vec::new();
+    while let Some(record) = records.next() {
+        match record_type(record) {
+            "sec" | "ssb" => bail!(
+                "the server serves secret key material, so its signing key has leaked; not \
+                 trusting it"
+            ),
+            "pub" => {
+                let mut fingerprint = None;
+                while let Some(next) = records.next_if(|next| !is_key_record(next)) {
+                    fingerprint = fingerprint.or_else(|| fingerprint_field(next));
+                }
+                primaries.push(fingerprint);
+            }
+            _ => {}
+        }
+    }
+    match primaries.as_slice() {
+        [Some(served)] if served.eq_ignore_ascii_case(reported) => Ok(()),
+        [Some(served)] => bail!(
+            "the server serves key {served}, but reports signing with {reported}; not trusting it"
+        ),
+        [None] => bail!("gpg listed the served key without its fingerprint; not trusting it"),
+        [] => bail!("the server serves no key"),
+        served => bail!(
+            "the server serves {} keys, not only {reported}; not trusting any of them",
+            served.len()
+        ),
+    }
+}
+
+/// The type of a `gpg --with-colons` record, its first field.
+fn record_type(record: &str) -> &str {
+    record.split(':').next().unwrap_or_default()
+}
+
+/// Whether `record` starts a key, primary or subkey, public or secret.
+fn is_key_record(record: &str) -> bool {
+    matches!(record_type(record), "pub" | "sub" | "sec" | "ssb")
+}
+
+/// The fingerprint in an `fpr` record, its tenth field; `None` for any other
+/// record.
+fn fingerprint_field(record: &str) -> Option<&str> {
+    record.strip_prefix("fpr:")?.split(':').nth(8)
 }
 
 /// `program`, run as root: directly when we are, else through `sudo`, which
@@ -415,9 +523,15 @@ fn spawn_error(error: std::io::Error) -> anyhow::Error {
 mod tests {
     use super::{
         DEFAULT_REPO_NAME, DEFAULT_SIGLEVEL, Install, RepoKey, SIGNED_SIGLEVEL, append_stanza,
-        has_section, install_stanza, is_fingerprint, repo_config, repo_server_url,
+        check_key_listing, has_section, install_stanza, is_fingerprint, list_keys, repo_config,
+        repo_server_url,
     };
     use aurcache_common::api::repo::{RepoInfo, SigningInfo};
+    use aurcache_common::repo::KeyTrustCommands;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
 
     /// What a server answers, `listen_port` absent as from
     /// one too old to report it.
@@ -469,6 +583,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A line break in the published URL would add lines of the server's
+    /// choosing to `pacman.conf`, such as a repository with `SigLevel = Never`.
+    #[test]
+    fn a_published_url_must_be_one_url() {
+        for public_url in [
+            "http://mirror/repo\n[injected]\nSigLevel = Never",
+            "http://mirror/repo\r[injected]",
+            "http://mirror/repo\tpath",
+            "http://mirror/repo path",
+        ] {
+            let error = repo_config(
+                "http://host:8080/api",
+                None,
+                None,
+                None,
+                Some(&published(public_url, Some(8081))),
+                None,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("whitespace or a control"), "{error}");
+            assert!(!error.contains(['\n', '\r', '\t']), "{error}");
+        }
     }
 
     #[test]
@@ -801,5 +940,167 @@ mod tests {
             };
             assert!(RepoKey::new(&reported, "http://localhost:8080/api").is_err());
         }
+    }
+
+    /// The genuine key, as `gpg --show-keys --with-colons` lists it.
+    const GENUINE_KEY: &str = "\
+pub:-:2048:1:2752DD098AF3E054:1796757080:::-:::scSC::::::23::0:
+fpr:::::::::B6C546C17E1C4009C6DAE31C2752DD098AF3E054:
+uid:-::::1796757080::000C3BCA78110C5E2C70BC62A68718365B940441::Genuine <g@x>::::::::::0:
+";
+
+    /// Another key, which carries the genuine key's public material as an
+    /// encryption subkey: that takes no signature by the genuine key.
+    const KEY_WITH_GENUINE_SUBKEY: &str = "\
+pub:-:2048:1:0BF735182AC1AFFB:1796757080:::-:::scESC::::::23::0:
+fpr:::::::::132D0C6068CA724F759D1C7F0BF735182AC1AFFB:
+uid:-::::1796757080::1105EE8DC16E3A7C822CC19C438BC323FAC90D03::Attacker <a@x>::::::::::0:
+sub:-:2048:1:2752DD098AF3E054:1796757080::::::e::::::23:
+fpr:::::::::B6C546C17E1C4009C6DAE31C2752DD098AF3E054:
+";
+
+    /// A key with a designated revoker: gpg lists the revoker, by its own
+    /// fingerprint, between the key and the key's fingerprint.
+    const KEY_WITH_REVOKER: &str = "\
+pub:-:255:22:5A1F296DAAB96F93:1767225600:::-:::scSC:::::ed25519:::0:
+rvk:::22::::::373BC690DDF1E066ACF0DD5006F2F1385868E024:80:
+fpr:::::::::BECA95BBBE79A978ACEA73FE5A1F296DAAB96F93:
+uid:-::::1767225600::A37B1B5AA33129CFAE8A41A0664BFD59E3F0F69D::Revocable <revocable@example.org>::::::::::0:
+";
+
+    const GENUINE_FINGERPRINT: &str = "B6C546C17E1C4009C6DAE31C2752DD098AF3E054";
+
+    /// Only a served key that is the reported one, alone, is added: gpg
+    /// would lsign the primary key of whichever block holds the fingerprint.
+    #[test]
+    fn only_the_reported_key_alone_is_added() {
+        check_key_listing(GENUINE_KEY, GENUINE_FINGERPRINT).unwrap();
+        // The server may report it in lower case; gpg lists it in upper case.
+        check_key_listing(GENUINE_KEY, &GENUINE_FINGERPRINT.to_lowercase()).unwrap();
+        check_key_listing(KEY_WITH_REVOKER, "BECA95BBBE79A978ACEA73FE5A1F296DAAB96F93").unwrap();
+
+        let refused = |listing: &str| {
+            check_key_listing(listing, GENUINE_FINGERPRINT)
+                .unwrap_err()
+                .to_string()
+        };
+        let err = refused(KEY_WITH_GENUINE_SUBKEY);
+        assert!(
+            err.contains("132D0C6068CA724F759D1C7F0BF735182AC1AFFB"),
+            "{err}"
+        );
+        assert!(refused(&format!("{GENUINE_KEY}{KEY_WITH_GENUINE_SUBKEY}")).contains("2 keys"));
+        assert!(refused("").contains("no key"));
+        assert!(
+            refused("pub:-:2048:1:2752DD098AF3E054:1796757080:::-:::scSC::::::23::0:\n")
+                .contains("without its fingerprint")
+        );
+        // A primary key without a fingerprint does not take its subkey's.
+        let without = KEY_WITH_GENUINE_SUBKEY.replacen(
+            "fpr:::::::::132D0C6068CA724F759D1C7F0BF735182AC1AFFB:\n",
+            "",
+            1,
+        );
+        assert!(refused(&without).contains("without its fingerprint"));
+    }
+
+    /// A served secret key is refused, whatever its fingerprint: the server
+    /// never serves one unless its key has leaked.
+    #[test]
+    fn a_secret_key_is_refused() {
+        for listing in [
+            GENUINE_KEY.replacen("pub:", "sec:", 1),
+            KEY_WITH_GENUINE_SUBKEY.replacen("sub:", "ssb:", 1),
+        ] {
+            let err = check_key_listing(&listing, GENUINE_FINGERPRINT).unwrap_err();
+            assert!(err.to_string().contains("secret key"), "{err}");
+        }
+    }
+
+    /// The fingerprint of `tests/fixtures/genuine-key.asc`.
+    const FIXTURE_FINGERPRINT: &str = "373BC690DDF1E066ACF0DD5006F2F1385868E024";
+    const GENUINE_ASC: &str = include_str!("../tests/fixtures/genuine-key.asc");
+    const ATTACK_ASC: &str = include_str!("../tests/fixtures/subkey-attack.asc");
+    /// A key whose `rvk` record names the genuine key as its revoker.
+    const REVOKER_ASC: &str = include_str!("../tests/fixtures/designated-revoker.asc");
+
+    /// Whether gpg runs here, saying so when it does not. Under CI it must:
+    /// there a missing gpg fails the test instead of skipping it.
+    fn has_gpg() -> bool {
+        if Command::new("gpg").arg("--version").output().is_ok() {
+            return true;
+        }
+        assert!(std::env::var_os("CI").is_none(), "gpg is not installed");
+        // Past the test harness, which hides what a passing test prints.
+        std::io::stderr()
+            .write_all(b"skipped: gpg is not installed\n")
+            .unwrap();
+        false
+    }
+
+    /// The check on what gpg itself lists for real keys: the genuine one, a
+    /// key that carries it as a subkey, and one with a designated revoker.
+    #[test]
+    fn served_keys_are_checked_as_gpg_lists_them() {
+        if !has_gpg() {
+            return;
+        }
+        let check = |armored: &str, reported: &str| {
+            check_key_listing(&list_keys(armored).unwrap(), reported)
+        };
+        check(GENUINE_ASC, FIXTURE_FINGERPRINT).unwrap();
+        check(REVOKER_ASC, "BECA95BBBE79A978ACEA73FE5A1F296DAAB96F93").unwrap();
+
+        let err = check(ATTACK_ASC, FIXTURE_FINGERPRINT).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("6CAB171822E5DD5ADF3C8AD572678BAA3BA19E14"),
+            "{err}"
+        );
+        // The revoker's fingerprint in `rvk` is not the key's own.
+        let err = check(REVOKER_ASC, FIXTURE_FINGERPRINT).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("BECA95BBBE79A978ACEA73FE5A1F296DAAB96F93"),
+            "{err}"
+        );
+    }
+
+    /// The commands printed for trusting the key by hand add the genuine key,
+    /// and add nothing when the served key only carries it as a subkey, only
+    /// names it as its revoker, or comes with another key.
+    #[test]
+    fn the_manual_recipe_adds_only_the_reported_key() {
+        if !has_gpg() {
+            return;
+        }
+        let added = |armored: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            // Records what the recipe runs as root, rather than running it.
+            let bin = dir.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            let sudo = bin.join("sudo");
+            fs::write(&sudo, "#!/bin/sh\necho \"$@\" >> \"$SUDO_LOG\"\n").unwrap();
+            fs::set_permissions(&sudo, fs::Permissions::from_mode(0o755)).unwrap();
+            let log = dir.path().join("sudo.log");
+            let served = dir.path().join("served.asc");
+            fs::write(&served, armored).unwrap();
+            let url = format!("file://{}", served.display());
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            Command::new("sh")
+                .arg("-c")
+                .arg(KeyTrustCommands::new(&url, FIXTURE_FINGERPRINT).add)
+                .current_dir(dir.path())
+                .env("PATH", path)
+                .env("GNUPGHOME", dir.path())
+                .env("SUDO_LOG", &log)
+                .output()
+                .unwrap();
+            fs::read_to_string(&log).unwrap_or_default()
+        };
+        assert_eq!(added(GENUINE_ASC), "pacman-key --add aurcache-key.asc\n");
+        assert_eq!(added(ATTACK_ASC), "");
+        assert_eq!(added(REVOKER_ASC), "");
+        assert_eq!(added(&format!("{GENUINE_ASC}{REVOKER_ASC}")), "");
     }
 }
