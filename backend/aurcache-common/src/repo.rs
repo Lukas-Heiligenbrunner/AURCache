@@ -108,26 +108,41 @@ pub fn key_url(api_url: &str) -> String {
 /// would type them, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyTrustCommands {
-    /// `--add -` for the pipe: `pacman-key --add` with no file refuses.
+    /// Fetches the key into the working directory and adds it only if gpg
+    /// lists exactly one public primary key there, with the reported
+    /// fingerprint: `pacman-key --lsign-key` signs the primary key of
+    /// whichever block holds that fingerprint, subkeys included, so a served
+    /// key that carried it as a subkey would be trusted in its place.
     pub add: String,
-    /// By the reported fingerprint, so that under `SigLevel = Required` a
-    /// served key that is not that one stays untrusted.
+    /// By the reported fingerprint, which `add` checked is the primary key
+    /// that it added.
     pub lsign: String,
 }
+
+/// Where `KeyTrustCommands::add` saves the served key: the working directory,
+/// so that it is not in a directory that others can write to.
+const KEY_FILE: &str = "aurcache-key.asc";
+
+/// An awk program over `gpg --show-keys --with-colons` that exits non-zero
+/// unless the listing holds exactly one `pub` record, no secret key, and the
+/// first `fpr` record after the `pub` (before any `sub`) is `f`, in either
+/// case. A designated revoker's `rvk` record may come between the two.
+const KEY_LISTING_CHECK: &str = "/^pub:/{n++;p=1} /^sub:/{p=0} /^(sec|ssb):/{s=1} \
+p&&/^fpr:/{ok=toupper($10)==toupper(f);p=0} END{exit !(n==1&&ok&&!s)}";
 
 impl KeyTrustCommands {
     /// For the key `key_url` serves, whose fingerprint is `fingerprint`.
     #[must_use]
     pub fn new(key_url: &str, fingerprint: &str) -> Self {
+        let fingerprint = crate::shell::quote_argument(fingerprint);
         Self {
             add: format!(
-                "curl -fsSL {} | sudo pacman-key --add -",
+                "curl -fsSL {} -o {KEY_FILE} && gpg --show-keys --with-colons {KEY_FILE} \
+                 | awk -F: -v f={fingerprint} '{KEY_LISTING_CHECK}' \
+                 && sudo pacman-key --add {KEY_FILE}",
                 crate::shell::quote_argument(key_url)
             ),
-            lsign: format!(
-                "sudo pacman-key --lsign-key {}",
-                crate::shell::quote_argument(fingerprint)
-            ),
+            lsign: format!("sudo pacman-key --lsign-key {fingerprint}"),
         }
     }
 }
@@ -170,7 +185,12 @@ mod tests {
         );
         assert_eq!(
             commands.add,
-            "curl -fsSL http://aurcache.example.com:8080/api/repo/key | sudo pacman-key --add -"
+            "curl -fsSL http://aurcache.example.com:8080/api/repo/key -o aurcache-key.asc \
+             && gpg --show-keys --with-colons aurcache-key.asc \
+             | awk -F: -v f=0123456789ABCDEF0123456789ABCDEF01234567 \
+             '/^pub:/{n++;p=1} /^sub:/{p=0} /^(sec|ssb):/{s=1} \
+             p&&/^fpr:/{ok=toupper($10)==toupper(f);p=0} END{exit !(n==1&&ok&&!s)}' \
+             && sudo pacman-key --add aurcache-key.asc"
         );
         assert_eq!(
             commands.lsign,
