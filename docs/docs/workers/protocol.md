@@ -32,7 +32,8 @@ that the server signed. Only the enrollment routes work without one.
    `GET /api/worker/ca/fingerprint` its SHA-256 fingerprint. A worker given a
    fingerprint (`AURCACHE_SERVER_CA_FINGERPRINT` for the workers here) checks
    it; one without trusts the CA on first use. Either way it keeps the CA and
-   verifies the server against it from then on.
+   verifies the server against it alone from then on: a certificate for the
+   server's name that a public authority issued is refused.
 2. **Register.** The worker makes a key pair, then sends `POST
    /api/worker/register` with a certificate signing request and a description
    of itself: name, architectures, concurrency, priority, package affinity, its

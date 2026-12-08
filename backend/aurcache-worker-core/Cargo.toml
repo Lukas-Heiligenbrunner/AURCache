@@ -32,3 +32,6 @@ aurcache-ca = { path = "../aurcache-ca" }
 tokio = { workspace = true, features = ["full", "test-util"] }
 tempfile = { workspace = true }
 libc = "0.2"
+# A TLS server for the CA pin test, on the provider reqwest already brings.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false }

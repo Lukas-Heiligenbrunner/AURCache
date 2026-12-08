@@ -17,7 +17,9 @@ use aurcache_common::worker::{
     RegisterStatus, WorkerLogReport,
 };
 use percent_encoding::{AsciiSet, CONTROLS};
-use reqwest::{Body, Certificate, Client, Identity, RequestBuilder, Response, StatusCode};
+use reqwest::{
+    Body, Certificate, Client, ClientBuilder, Identity, RequestBuilder, Response, StatusCode,
+};
 use std::time::Duration;
 use tokio_util::io::ReaderStream;
 
@@ -240,6 +242,16 @@ pub async fn fetch_and_pin_ca(base: &str, pin: Option<&str>) -> Result<String> {
     Ok(ca_pem)
 }
 
+/// A client that trusts `ca` alone: with the platform's roots as well, any
+/// publicly trusted certificate for the server's name would pass for the
+/// server.
+fn pinned(ca: Certificate) -> ClientBuilder {
+    Client::builder()
+        .tls_backend_rustls()
+        .tls_certs_only([ca])
+        .connect_timeout(CONNECT_TIMEOUT)
+}
+
 /// SHA-256 fingerprint of a PEM certificate: the same function the server
 /// logs its CA fingerprint with, so a pinned value always matches.
 fn ca_fingerprint(pem: &str) -> Result<String> {
@@ -263,10 +275,7 @@ impl WorkerClient {
     /// client identity (job endpoints will 401/403 until authenticated).
     pub fn enrollment(base: &str, ca_pem: &str) -> Result<Self> {
         let ca = Certificate::from_pem(ca_pem.as_bytes()).context("parsing CA cert")?;
-        let http = Client::builder()
-            .use_rustls_tls()
-            .add_root_certificate(ca)
-            .connect_timeout(CONNECT_TIMEOUT)
+        let http = pinned(ca)
             .read_timeout(READ_TIMEOUT)
             .build()
             .context("building enrollment client")?;
@@ -305,11 +314,8 @@ impl WorkerClient {
         let identity =
             Identity::from_pem(&identity_pem).context("building client identity from PEM")?;
         let builder = || {
-            Client::builder()
-                .use_rustls_tls()
-                .add_root_certificate(ca.clone())
+            pinned(ca.clone())
                 .identity(identity.clone())
-                .connect_timeout(CONNECT_TIMEOUT)
                 .tcp_keepalive(TCP_KEEPALIVE)
         };
         let http = builder()
