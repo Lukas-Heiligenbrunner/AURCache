@@ -13,10 +13,12 @@ use aurcache_common::ports::AURCACHE_REPO_PORT;
 use aurcache_common::repo::KeyTrustCommands;
 use aurcache_common::repo::host_from_url;
 use serde::Serialize;
+use std::fmt;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::str::FromStr;
 
 /// The name assumed offline or when a server predates configurable names.
 pub use aurcache_common::repo::DEFAULT_REPO_NAME;
@@ -47,9 +49,10 @@ pub struct RepoConfig {
 /// where to get it.
 #[derive(Debug, Clone, Serialize)]
 pub struct RepoKey {
-    /// As the server reported it; [`RepoKey::new`] checks the fingerprint.
-    #[serde(flatten)]
-    pub signing: SigningInfo,
+    /// The primary key's, which clients lsign.
+    pub fingerprint: Fingerprint,
+    /// Whether packages published before signing began may still be unsigned.
+    pub backfilling: bool,
     /// Where the armored public key is served, without authentication.
     pub url: String,
 }
@@ -59,28 +62,49 @@ impl RepoKey {
     /// unless its fingerprint is one -- 40 hex digits -- since it goes into
     /// the commands printed and run as root.
     pub fn new(signing: &SigningInfo, api_url: &str) -> Result<Self> {
-        if !is_fingerprint(&signing.fingerprint) {
-            bail!(
+        let fingerprint = signing.fingerprint.parse().map_err(|_| {
+            anyhow!(
                 "the server reported {:?} as its signing key's fingerprint, which is not one",
                 signing.fingerprint
-            );
-        }
+            )
+        })?;
         Ok(Self {
-            signing: signing.clone(),
+            fingerprint,
+            backfilling: signing.backfilling,
             url: aurcache_common::repo::key_url(api_url),
         })
     }
+}
 
-    /// As `pacman-key --lsign-key` takes it.
+/// An OpenPGP v4 fingerprint: 40 hex digits, read in either case and kept in
+/// upper case, as `pacman-key --lsign-key` takes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Fingerprint(String);
+
+impl Fingerprint {
     #[must_use]
-    pub fn fingerprint(&self) -> &str {
-        &self.signing.fingerprint
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-/// Whether `text` is an OpenPGP v4 fingerprint: 40 hex digits.
-fn is_fingerprint(text: &str) -> bool {
-    text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+impl FromStr for Fingerprint {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(Self(text.to_ascii_uppercase()));
+        }
+        Err(format!(
+            "{text:?} is not a key fingerprint (40 hex digits, no spaces)"
+        ))
+    }
+}
+
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// The `Server =` value for the repository published by the instance at
@@ -159,7 +183,7 @@ pub fn repo_config(
     aurcache_common::repo::validate_name(&name).map_err(anyhow::Error::msg)?;
     let siglevel = siglevel.unwrap_or_else(|| {
         match &key {
-            Some(key) if !key.signing.backfilling => SIGNED_SIGLEVEL,
+            Some(key) if !key.backfilling => SIGNED_SIGLEVEL,
             _ => DEFAULT_SIGLEVEL,
         }
         .to_string()
@@ -322,20 +346,16 @@ pub fn print_repo_config(config: &RepoConfig) {
 pub fn print_trust_instructions(name: &str, key: &RepoKey) {
     eprintln!(
         "[{name}] is signed with key {}. pacman refuses it if it does not trust that key yet:",
-        key.fingerprint()
+        key.fingerprint
     );
-    let commands = KeyTrustCommands::new(&key.url, key.fingerprint());
+    let commands = KeyTrustCommands::new(&key.url, key.fingerprint.as_str());
     eprintln!("  {} &&\n  {}", commands.add, commands.lsign);
 }
 
 /// On stderr, while the server is still signing what it published before
 /// and `config` keeps signatures optional for it, when to require them.
 pub fn print_backfill_note(config: &RepoConfig) {
-    if config
-        .key
-        .as_ref()
-        .is_some_and(|key| key.signing.backfilling)
-        && config.siglevel == DEFAULT_SIGLEVEL
+    if config.key.as_ref().is_some_and(|key| key.backfilling) && config.siglevel == DEFAULT_SIGLEVEL
     {
         eprintln!(
             "The server has not signed everything yet. Once `aurcli repo config` prints \
@@ -355,26 +375,104 @@ pub enum KeyTrust {
     NotTrusted,
 }
 
+/// What decides whether `--install` trusts a signed repository's key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyApproval {
+    /// `--trust-key`: the key is trusted if the server reports this
+    /// fingerprint, and refused otherwise.
+    Fingerprint(Fingerprint),
+    /// `--yes`: whatever key the server reports is trusted.
+    Unchecked,
+    /// Someone at the terminal, shown the fingerprint, says yes or no.
+    Prompt,
+}
+
+/// Refuse `approval` when what the server answered about signing, `signing`,
+/// leaves it nothing to approve or would defeat it. `siglevel` is the one
+/// given on the command line, if any.
+///
+/// The prompt takes any answer. `--yes` and `--trust-key` refuse a server
+/// that could not be asked, rather than take it for one that does not sign.
+/// `--trust-key` also refuses one that does not sign or that reports another
+/// fingerprint, and, without `siglevel`, one that is still signing what it
+/// published earlier. That server's word alone would make the stanza take
+/// unsigned packages.
+pub fn check_approval(
+    approval: &KeyApproval,
+    signing: Result<Option<&SigningInfo>, &anyhow::Error>,
+    siglevel: Option<&str>,
+) -> Result<()> {
+    if matches!(approval, KeyApproval::Prompt) {
+        return Ok(());
+    }
+    let signing = match signing {
+        Ok(signing) => signing,
+        Err(e) => bail!(
+            "not trusting a key: the server could not be asked which key it signs with: {e:#}"
+        ),
+    };
+    let KeyApproval::Fingerprint(stated) = approval else {
+        return Ok(());
+    };
+    let Some(signing) = signing else {
+        bail!("--trust-key names a key, but the server does not report signing the repository");
+    };
+    // `stated` is 40 upper-case hex digits, so this is equality as fingerprints.
+    if !signing.fingerprint.eq_ignore_ascii_case(stated.as_str()) {
+        bail!(
+            "the server signs with key {}, not {stated}; not trusting it",
+            signing.fingerprint
+        );
+    }
+    if signing.backfilling && siglevel.is_none() {
+        bail!(
+            "not trusting a key yet: the server reports that it is still signing what it \
+             published earlier, so a new stanza would accept unsigned packages; retry once it \
+             is done, or pass --siglevel for a new section"
+        );
+    }
+    Ok(())
+}
+
 /// Add the served key to pacman's keyring and lsign it by the reported
 /// fingerprint, as root, if `armored` holds that key and no other.
 pub fn trust_key(armored: &str, key: &RepoKey) -> Result<()> {
-    check_key_listing(&list_keys(armored)?, key.fingerprint())?;
-    let mut add = as_root("pacman-key");
-    add.args(["--add", "-"]);
-    if !run_with_input(&mut add, armored.as_bytes())
+    check_key_listing(&list_keys(armored)?, &key.fingerprint)?;
+    // A fresh container's keyring has no secret key for --lsign-key to sign
+    // with; --init makes one, and creates no key in a keyring that already
+    // has one.
+    if !pacman_key(&["--init"])
+        .status()
         .map_err(spawn_error)?
         .success()
     {
-        bail!("pacman-key --add did not add the repository's key");
+        bail!("`pacman-key --init` (as root) failed to set up pacman's keyring");
     }
-    let signed = as_root("pacman-key")
-        .args(["--lsign-key", key.fingerprint()])
+    if !run_with_input(&mut pacman_key(&["--add", "-"]), armored.as_bytes())
+        .map_err(spawn_error)?
+        .success()
+    {
+        bail!("`pacman-key --add` (as root) failed to add the repository's key");
+    }
+    if !pacman_key(&["--lsign-key", key.fingerprint.as_str()])
         .status()
-        .map_err(spawn_error)?;
-    if !signed.success() {
-        bail!("pacman-key --lsign-key {} failed", key.fingerprint());
+        .map_err(spawn_error)?
+        .success()
+    {
+        bail!(
+            "`pacman-key --lsign-key {}` (as root) failed",
+            key.fingerprint
+        );
     }
     Ok(())
+}
+
+/// `pacman-key args`, as root, with its output on our stderr: stdout is for
+/// the command's result, `--format json` included.
+fn pacman_key(args: &[&str]) -> Command {
+    let mut command = as_root("pacman-key");
+    command.args(args).stdout(std::io::stderr());
+    command
 }
 
 /// The keys in `armored`, as `gpg --show-keys --with-colons` lists them.
@@ -427,7 +525,7 @@ fn list_keys(armored: &str) -> Result<String> {
 /// primary key is a `pub` record, and its fingerprint the first `fpr` record
 /// before the next key's record (a designated revoker's `rvk` may come
 /// between). A server serves no secret key (`sec`, `ssb`) unless it leaked.
-fn check_key_listing(listing: &str, reported: &str) -> Result<()> {
+fn check_key_listing(listing: &str, reported: &Fingerprint) -> Result<()> {
     let mut records = listing.lines().peekable();
     let mut primaries = Vec::new();
     while let Some(record) = records.next() {
@@ -447,7 +545,13 @@ fn check_key_listing(listing: &str, reported: &str) -> Result<()> {
         }
     }
     match primaries.as_slice() {
-        [Some(served)] if served.eq_ignore_ascii_case(reported) => Ok(()),
+        [Some(served)]
+            if served
+                .parse::<Fingerprint>()
+                .is_ok_and(|served| served == *reported) =>
+        {
+            Ok(())
+        }
         [Some(served)] => bail!(
             "the server serves key {served}, but reports signing with {reported}; not trusting it"
         ),
@@ -522,9 +626,9 @@ fn spawn_error(error: std::io::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_REPO_NAME, DEFAULT_SIGLEVEL, Install, RepoKey, SIGNED_SIGLEVEL, append_stanza,
-        check_key_listing, has_section, install_stanza, is_fingerprint, list_keys, repo_config,
-        repo_server_url,
+        DEFAULT_REPO_NAME, DEFAULT_SIGLEVEL, Fingerprint, Install, KeyApproval, RepoKey,
+        SIGNED_SIGLEVEL, append_stanza, check_approval, check_key_listing, has_section,
+        install_stanza, list_keys, repo_config, repo_server_url,
     };
     use aurcache_common::api::repo::{RepoInfo, SigningInfo};
     use aurcache_common::repo::KeyTrustCommands;
@@ -876,7 +980,7 @@ mod tests {
         assert_eq!(signed.siglevel, SIGNED_SIGLEVEL);
         let key = signed.key.unwrap();
         assert_eq!(
-            key.fingerprint(),
+            key.fingerprint.as_str(),
             "0123456789ABCDEF0123456789ABCDEF01234567"
         );
         assert_eq!(key.url, "http://192.168.1.5:8080/api/repo/key");
@@ -902,7 +1006,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.siglevel, DEFAULT_SIGLEVEL);
-        assert!(config.key.unwrap().signing.backfilling);
+        assert!(config.key.unwrap().backfilling);
     }
 
     #[test]
@@ -919,12 +1023,15 @@ mod tests {
         assert_eq!(config.siglevel, "Never");
     }
 
-    /// A fingerprint the server reports goes into commands run as root, so
-    /// anything but 40 hex digits is refused before it gets there.
+    /// A fingerprint goes into commands run as root, so anything but 40 hex
+    /// digits is refused before it gets there, whether the server reports it
+    /// or `--trust-key` states it. Either case is taken, as the same key.
     #[test]
     fn only_a_fingerprint_is_taken_for_one() {
-        assert!(is_fingerprint("0123456789ABCDEF0123456789ABCDEF01234567"));
-        assert!(is_fingerprint("0123456789abcdef0123456789abcdef01234567"));
+        let upper = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let parsed = upper.parse::<Fingerprint>().unwrap();
+        assert_eq!(parsed.as_str(), upper);
+        assert_eq!(upper.to_lowercase().parse::<Fingerprint>().unwrap(), parsed);
         for not in [
             "",
             "0123456789ABCDEF0123456789ABCDEF0123456",
@@ -932,14 +1039,40 @@ mod tests {
             "0123456789ABCDEF0123456789ABCDEF0123456G",
             "--homedir=/tmp/x 0123456789ABCDEF01234567",
             "0123456789ABCDEF0123456789ABCDEF0123456 ",
+            "0123 4567 89AB CDEF 0123 4567 89AB CDEF 0123 4567",
         ] {
-            assert!(!is_fingerprint(not), "{not:?}");
+            assert!(not.parse::<Fingerprint>().is_err(), "{not:?}");
             let reported = SigningInfo {
                 fingerprint: not.to_string(),
                 backfilling: false,
             };
             assert!(RepoKey::new(&reported, "http://localhost:8080/api").is_err());
         }
+    }
+
+    /// The key is trusted only if it is the stated one, and a mismatch names
+    /// both, so the log says which key the server offered.
+    #[test]
+    fn only_the_stated_key_is_trusted() {
+        let mut reported = signing(false);
+        reported.fingerprint = reported.fingerprint.to_lowercase();
+        let approve = |stated: &str| {
+            check_approval(
+                &KeyApproval::Fingerprint(fingerprint(stated)),
+                Ok(Some(&reported)),
+                None,
+            )
+        };
+        approve("0123456789ABCDEF0123456789ABCDEF01234567").unwrap();
+
+        let other = "FEDCBA9876543210FEDCBA9876543210FEDCBA98";
+        let err = approve(other).unwrap_err().to_string();
+        assert!(err.contains(other), "{err}");
+        assert!(err.contains(&reported.fingerprint), "{err}");
+    }
+
+    fn fingerprint(text: &str) -> Fingerprint {
+        text.parse().unwrap()
     }
 
     /// The genuine key, as `gpg --show-keys --with-colons` lists it.
@@ -974,13 +1107,16 @@ uid:-::::1767225600::A37B1B5AA33129CFAE8A41A0664BFD59E3F0F69D::Revocable <revoca
     /// would lsign the primary key of whichever block holds the fingerprint.
     #[test]
     fn only_the_reported_key_alone_is_added() {
-        check_key_listing(GENUINE_KEY, GENUINE_FINGERPRINT).unwrap();
-        // The server may report it in lower case; gpg lists it in upper case.
-        check_key_listing(GENUINE_KEY, &GENUINE_FINGERPRINT.to_lowercase()).unwrap();
-        check_key_listing(KEY_WITH_REVOKER, "BECA95BBBE79A978ACEA73FE5A1F296DAAB96F93").unwrap();
+        let genuine = fingerprint(GENUINE_FINGERPRINT);
+        check_key_listing(GENUINE_KEY, &genuine).unwrap();
+        check_key_listing(
+            KEY_WITH_REVOKER,
+            &fingerprint("BECA95BBBE79A978ACEA73FE5A1F296DAAB96F93"),
+        )
+        .unwrap();
 
         let refused = |listing: &str| {
-            check_key_listing(listing, GENUINE_FINGERPRINT)
+            check_key_listing(listing, &genuine)
                 .unwrap_err()
                 .to_string()
         };
@@ -1008,11 +1144,12 @@ uid:-::::1767225600::A37B1B5AA33129CFAE8A41A0664BFD59E3F0F69D::Revocable <revoca
     /// never serves one unless its key has leaked.
     #[test]
     fn a_secret_key_is_refused() {
+        let genuine = fingerprint(GENUINE_FINGERPRINT);
         for listing in [
             GENUINE_KEY.replacen("pub:", "sec:", 1),
             KEY_WITH_GENUINE_SUBKEY.replacen("sub:", "ssb:", 1),
         ] {
-            let err = check_key_listing(&listing, GENUINE_FINGERPRINT).unwrap_err();
+            let err = check_key_listing(&listing, &genuine).unwrap_err();
             assert!(err.to_string().contains("secret key"), "{err}");
         }
     }
@@ -1046,7 +1183,7 @@ uid:-::::1767225600::A37B1B5AA33129CFAE8A41A0664BFD59E3F0F69D::Revocable <revoca
             return;
         }
         let check = |armored: &str, reported: &str| {
-            check_key_listing(&list_keys(armored).unwrap(), reported)
+            check_key_listing(&list_keys(armored).unwrap(), &fingerprint(reported))
         };
         check(GENUINE_ASC, FIXTURE_FINGERPRINT).unwrap();
         check(REVOKER_ASC, "BECA95BBBE79A978ACEA73FE5A1F296DAAB96F93").unwrap();

@@ -477,9 +477,37 @@ pub(crate) struct RepoConfigArgs {
     /// if the file is not already writable, and leaves the file alone if the
     /// repository is already configured. For a signed repository, first offers
     /// to add its key to pacman's keyring and trust it, showing the
-    /// fingerprint.
+    /// fingerprint, unless --trust-key or --yes answers for you.
     #[arg(long)]
     pub(crate) install: bool,
+
+    /// Trust the repository's key without asking, if the server reports this
+    /// fingerprint: 40 hex digits, as the server's Settings page or log shows
+    /// them. For scripts that got the fingerprint some other way than from
+    /// the server's API. It refuses, before fetching the key, a server that
+    /// reports another fingerprint, one that does not sign the repository,
+    /// one that cannot be asked, and, without --siglevel, one that reports
+    /// that it is still signing what it published earlier (its stanza would
+    /// accept unsigned packages).
+    #[arg(
+        long,
+        value_name = "FINGERPRINT",
+        requires = "install",
+        conflicts_with_all = ["offline", "yes"]
+    )]
+    pub(crate) trust_key: Option<repo::Fingerprint>,
+
+    /// Trust whatever key the server reports, without asking or comparing its
+    /// fingerprint with anything: whoever answers for the server picks the
+    /// key. Only for a network that you know is safe right now; a script that
+    /// can pin the key uses --trust-key instead. A server that cannot be asked
+    /// is refused. A server that reports no signing gets an unsigned
+    /// `Optional TrustAll` stanza, with no key trusted. A server that reports
+    /// that it is still signing what it published earlier gets an `Optional
+    /// TrustAll` stanza, which accepts unsigned packages; use --trust-key or
+    /// pass --siglevel to rule that out.
+    #[arg(long, short = 'y', requires = "install", conflicts_with = "offline")]
+    pub(crate) yes: bool,
 
     /// The pacman configuration to write to.
     #[arg(long, default_value = repo::PACMAN_CONF)]
@@ -508,6 +536,18 @@ pub(crate) struct RepoConfigArgs {
     /// `Optional TrustAll` for one that does not.
     #[arg(long)]
     pub(crate) siglevel: Option<String>,
+}
+
+impl RepoConfigArgs {
+    /// What `--trust-key` and `--yes` say about trusting the key; clap lets
+    /// at most one of them through.
+    pub(crate) fn key_approval(&self) -> repo::KeyApproval {
+        match (&self.trust_key, self.yes) {
+            (Some(fingerprint), _) => repo::KeyApproval::Fingerprint(fingerprint.clone()),
+            (None, true) => repo::KeyApproval::Unchecked,
+            (None, false) => repo::KeyApproval::Prompt,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -1292,6 +1332,55 @@ mod tests {
         };
         assert!(args.install);
         assert_eq!(args.pacman_conf, PathBuf::from(repo::PACMAN_CONF));
+    }
+
+    /// Both answer the trust prompt, so they only mean something with
+    /// `--install` and without `--offline`, and only one at a time.
+    #[test]
+    fn repo_config_answers_the_trust_prompt_only_when_installing() {
+        use clap::error::ErrorKind;
+        const FINGERPRINT: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let config_args = |argv: &[&str]| {
+            let cli = Cli::try_parse_from(["aurcli", "repo", "config"].iter().chain(argv))?;
+            let Command::Repo {
+                command: RepoCommand::Config(args),
+            } = cli.command
+            else {
+                panic!("expected repo config");
+            };
+            Ok::<_, clap::Error>(args)
+        };
+
+        let approval = |argv: &[&str]| config_args(argv).unwrap().key_approval();
+        assert_eq!(
+            approval(&["--install", "--trust-key", FINGERPRINT]),
+            repo::KeyApproval::Fingerprint(FINGERPRINT.parse().unwrap())
+        );
+        assert_eq!(approval(&["--install", "-y"]), repo::KeyApproval::Unchecked);
+        assert_eq!(approval(&["--install"]), repo::KeyApproval::Prompt);
+
+        let refused = |argv: &[&str]| config_args(argv).unwrap_err().kind();
+        assert_eq!(
+            refused(&["--trust-key", FINGERPRINT]),
+            ErrorKind::MissingRequiredArgument
+        );
+        assert_eq!(refused(&["--yes"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(
+            refused(&["--install", "--yes", "--trust-key", FINGERPRINT]),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            refused(&["--install", "--offline", "--trust-key", FINGERPRINT]),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            refused(&["--install", "--offline", "--yes"]),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            refused(&["--install", "--trust-key", "0123 4567 89AB CDEF"]),
+            ErrorKind::ValueValidation
+        );
     }
 
     #[test]

@@ -112,53 +112,31 @@ async fn run(client: &AurCacheClient, format: OutputFormat, command: ApiCommand)
     }
 }
 
-/// Ask the server how it publishes its repository, if we are in a position to.
+/// Ask the server how it publishes its repository.
 ///
 /// The server is the only party that knows whether the repository sits on a
 /// non-default port, under a path, or behind a reverse proxy — deriving it from
 /// the API URL is a guess that happens to be right for a default deployment.
-/// Ask unless explicitly offline, using a stored token when available. An
-/// instance without authentication can answer without one. Explicit name and
-/// port overrides still win over whichever metadata the server reports.
+/// Uses a stored token when available. An instance without authentication
+/// can answer without one. Explicit name and port overrides still win over
+/// whichever metadata the server reports.
 async fn published_repo(
     api_url: &str,
     cli_token: Option<String>,
-    args: &RepoConfigArgs,
-) -> Option<aurcache_client::RepoInfo> {
-    // Overriding the port still leaves the repository name to discover.
-    if args.offline {
-        return None;
-    }
-
+) -> Result<aurcache_client::RepoInfo> {
     let token = config::stored_token(cli_token).ok().flatten();
-    let client = AurCacheClient::new(api_url.to_string(), token).ok()?;
-    match client.repo_info().await {
-        Ok(info) => Some(info),
-        Err(e) => {
-            eprintln!(
-                "Warning: could not ask {api_url} how it publishes the repository \
-                 ({e:#}); using explicit overrides or defaults. Pass --offline to skip \
-                 this check."
-            );
-            None
-        }
-    }
+    let client = AurCacheClient::new(api_url.to_string(), token)?;
+    client.repo_info().await
 }
 
 /// Whether the server signs, asked without a token. `None` if it does not, or
-/// (404) predates signing; other errors are warned of.
-async fn repo_signing(api_url: &str) -> Option<SigningInfo> {
-    let client = AurCacheClient::new(api_url.to_string(), None).ok()?;
+/// (404) predates signing.
+async fn repo_signing(api_url: &str) -> Result<Option<SigningInfo>> {
+    let client = AurCacheClient::new(api_url.to_string(), None)?;
     match client.repo_signing().await {
-        Ok(signing) => signing,
-        Err(e) if aurcache_client::is_not_found(&e) => None,
-        Err(e) => {
-            eprintln!(
-                "Warning: could not ask {api_url} whether it signs the repository ({e:#}); \
-                 writing the stanza as for an unsigned one. Pass --offline to skip this check."
-            );
-            None
-        }
+        Ok(signing) => Ok(signing),
+        Err(e) if aurcache_client::is_not_found(&e) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -170,12 +148,45 @@ async fn run_repo_config(
     args: RepoConfigArgs,
 ) -> Result<()> {
     let api_url = config::resolve_url_only(cli_url)?;
-    let published = published_repo(&api_url, cli_token, &args).await;
-    let signing = if args.offline {
+    let approval = args.key_approval();
+    // Overriding the port still leaves the repository name to discover.
+    let published = if args.offline {
         None
+    } else {
+        match published_repo(&api_url, cli_token).await {
+            Ok(info) => Some(info),
+            Err(e) => {
+                // --trust-key and --yes exclude --offline.
+                let hint = if matches!(approval, repo::KeyApproval::Prompt) {
+                    " Pass --offline to skip this check."
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "Warning: could not ask {api_url} how it publishes the repository \
+                     ({e:#}); using explicit overrides or defaults.{hint}"
+                );
+                None
+            }
+        }
+    };
+    let signing = if args.offline {
+        Ok(None)
     } else {
         repo_signing(&api_url).await
     };
+    repo::check_approval(
+        &approval,
+        signing.as_ref().map(Option::as_ref),
+        args.siglevel.as_deref(),
+    )?;
+    let signing = signing.unwrap_or_else(|e| {
+        eprintln!(
+            "Warning: could not ask {api_url} whether it signs the repository ({e:#}); \
+             writing the stanza as for an unsigned one. Pass --offline to skip this check."
+        );
+        None
+    });
     let explicit_siglevel = args.siglevel.is_some();
     let config = repo::repo_config(
         &api_url,
@@ -194,15 +205,16 @@ async fn run_repo_config(
             // Read before the prompt, so a missing file stops it. install_stanza
             // reads it again: it may change while the prompt and sudo wait.
             let conf = repo::read_pacman_conf(&args.pacman_conf)?;
-            let trust = trust_repo_key(&api_url, &config.name, key).await?;
+            let trust = trust_repo_key(&api_url, &config.name, key, &approval).await?;
             if trust == repo::KeyTrust::NotTrusted {
                 repo::print_trust_instructions(&config.name, key);
                 // An untrusted signed repository fails every sync, so leave the
                 // file alone unless `--siglevel` is given.
                 if !explicit_siglevel && !repo::has_section(&conf, &config.name) {
                     bail!(
-                        "not adding [{}] to {}: answer yes at a terminal, or trust the key \
-                         with the commands above and pass --siglevel",
+                        "not adding [{}] to {}: name the key with --trust-key <fingerprint>, \
+                         answer yes at a terminal or with --yes, or trust it with the commands \
+                         above and pass --siglevel",
                         config.name,
                         args.pacman_conf.display()
                     );
@@ -217,6 +229,15 @@ async fn run_repo_config(
         outcome: repo::install_stanza(&args.pacman_conf, &config)?,
         key,
     };
+    if installed.outcome == repo::Install::AlreadyPresent
+        && matches!(approval, repo::KeyApproval::Fingerprint(_))
+    {
+        eprintln!(
+            "[{}] was already in {}, so its SigLevel is as it was: --trust-key only trusted the key.",
+            config.name,
+            args.pacman_conf.display()
+        );
+    }
     render(format, &installed, |installed| {
         let path = installed.path.display();
         if installed.outcome != repo::Install::AlreadyPresent {
@@ -234,27 +255,15 @@ async fn run_repo_config(
     })
 }
 
-/// Ask, showing the fingerprint, then trust the served key. Asked on every
-/// run: trusting again is harmless.
-async fn trust_repo_key(api_url: &str, name: &str, key: &repo::RepoKey) -> Result<repo::KeyTrust> {
-    if !config::is_interactive() {
-        eprintln!("Not trusting the repository's key without asking; nobody is here to ask.");
-        return Ok(repo::KeyTrust::NotTrusted);
-    }
-    eprintln!(
-        "[{name}] is signed with key {}. Trusting it lets pacman install whatever it signs.",
-        key.fingerprint()
-    );
-    eprintln!(
-        "That fingerprint came over the same connection as the key: before saying yes, \
-         compare it with the one on the server's Settings page or in its log."
-    );
-    let trust = dialoguer::Confirm::new()
-        .with_prompt("Add it to pacman's keyring and trust it?")
-        .default(false)
-        .interact()
-        .context("failed to read confirmation")?;
-    if !trust {
+/// Trust the served key, once `repo::check_approval` has accepted `approval`.
+/// The prompt asks on every run: trusting again is harmless.
+async fn trust_repo_key(
+    api_url: &str,
+    name: &str,
+    key: &repo::RepoKey,
+    approval: &repo::KeyApproval,
+) -> Result<repo::KeyTrust> {
+    if matches!(approval, repo::KeyApproval::Prompt) && !is_trust_confirmed(name, key)? {
         return Ok(repo::KeyTrust::NotTrusted);
     }
     // Served without authentication, like the repository itself.
@@ -263,7 +272,41 @@ async fn trust_repo_key(api_url: &str, name: &str, key: &repo::RepoKey) -> Resul
         .await
         .context("failed to fetch the repository's key")?;
     repo::trust_key(&armored, key)?;
+    // Nobody compared the key with anything under --yes, so the log is where
+    // to look.
+    let fingerprint = &key.fingerprint;
+    match approval {
+        repo::KeyApproval::Fingerprint(_) => {
+            eprintln!("Trusted [{name}]'s key {fingerprint}, which --trust-key names.");
+        }
+        repo::KeyApproval::Unchecked => {
+            eprintln!("Trusted [{name}]'s key {fingerprint}, which the server reports (--yes).");
+        }
+        repo::KeyApproval::Prompt => {}
+    }
     Ok(repo::KeyTrust::Trusted)
+}
+
+/// Whether someone at the terminal, shown the fingerprint, agrees to trust
+/// the key.
+fn is_trust_confirmed(name: &str, key: &repo::RepoKey) -> Result<bool> {
+    if !config::is_interactive() {
+        eprintln!("Not trusting the repository's key without asking; nobody is here to ask.");
+        return Ok(false);
+    }
+    eprintln!(
+        "[{name}] is signed with key {}. Trusting it lets pacman install whatever it signs.",
+        key.fingerprint
+    );
+    eprintln!(
+        "That fingerprint came over the same connection as the key: before saying yes, \
+         compare it with the one on the server's Settings page or in its log."
+    );
+    dialoguer::Confirm::new()
+        .with_prompt("Add it to pacman's keyring and trust it?")
+        .default(false)
+        .interact()
+        .context("failed to read confirmation")
 }
 
 fn run_completions(shell: clap_complete::Shell) {
