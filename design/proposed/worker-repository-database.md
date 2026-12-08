@@ -7,9 +7,10 @@ HTTP and with `SigLevel = Never`. In this design the server sends that
 repository's database with each job, over the worker protocol's mutual TLS,
 and the worker installs it in the build as pacman's sync database. pacman
 then checks every package from that repository against the checksum that the
-database lists, so an attacker on the path to the repository can no longer
-change what a build installs from it, signing or not, once the server and
-the worker both have this.
+database lists, so an attacker only on the path to the repository can no
+longer change what a build installs from it, signing or not, once the server
+and the worker both have this. One who is also on the path to a plain-HTTP
+official mirror still can ([The problem](#the-problem)).
 
 Code is cited from upstream/master at `47e5e1c9`, and pacman from git
 `a6f7467d` (v7.1.0-18). Signing for clients is
@@ -30,7 +31,8 @@ from two places, and neither is authenticated:
   worker appends it to every build's `pacman.conf`
   (`aurcache-worker-core/src/repo.rs:244`), after the official sections
   (`aurcache-utils/src/job_config.rs:73-81`). Its URL is plain HTTP unless
-  `AURCACHE_PUBLIC_URL` is `https` (`worker.rs:77-88`), and `https` is no
+  `AURCACHE_PUBLIC_URL`, or the worker's `AURCACHE_REPO_URL`, is `https`
+  (`worker.rs:77-88`), and `https` is no
   answer for compose and cluster workers: they reach the repository by an
   internal name that no public certificate covers, such as
   `http://aurcache:8081` (`compose/docker-compose.yaml:130`) or the server
@@ -112,48 +114,39 @@ name that the worker dials could answer the claim.
 Lukas-Heiligenbrunner/AURCache#516 makes the pin exclusive, and goes first:
 only with it is the job protocol closed to an attacker on the path.
 
-### The protocol: two optional fields
+### The protocol: one optional field
 
 ```rust
-pub struct ClaimRequest {
-    pub mirrorlist: MirrorlistPreference,
-    /// Whether the worker installs the repository database that a job
-    /// carries ([`JobDescriptor::sync_db_base64`]).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub wants_sync_db: bool,
-}
-
 pub struct JobDescriptor {
     // ...
     /// The instance repository's `<name>.db.tar.gz` for the build's
-    /// platform, as published, in standard base64; for a worker that asked.
+    /// platform, as published, in standard base64.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_db_base64: Option<String>,
 }
 ```
 
-Both fields are optional, and an absent one means what it means today, so
-protocol 1 allows them (`aurcache-common/src/worker.rs:15-16`).
-`RegisterRequest` stays as it is: the claim tells the server which workers
-want the database, as it already carries the required
-`ClaimRequest::mirrorlist` (`worker.rs:220-224`). Each field gets a fixture
-under `aurcache-common/tests/fixtures/worker-protocol/1/` and a line in
-`docs/docs/workers/protocol.md`. Under protocol 1 a worker has one
-repository section and knows its name, so the database needs none. The next
-protocol's `JobRepository` (`design/proposed/build-targets.md:157-169`)
+The field is optional, and its absence means what it means today, so
+protocol 1 allows it (`aurcache-common/src/worker.rs:15-16`). It gets a
+fixture under `aurcache-common/tests/fixtures/worker-protocol/1/` and a line
+in `docs/docs/workers/protocol.md`. The server sends it with every job: a
+worker that does not install it (an older one, or the demo worker) ignores
+it, and a request field to ask for it would stay in protocol 1 forever to
+save a few hundred KB per claim. Under protocol 1 a worker has one
+repository section and knows its name, so the database needs no name. The
+next protocol's `JobRepository` (`design/proposed/build-targets.md:157-169`)
 carries the database for its repository.
 
-**Older peers.** An older server ignores `wants_sync_db` and sends no
-database. The worker then builds as today, and warns once per registration
+**Older peers.** An older server sends no database. The worker then builds as today, and warns once per registration
 that its builds install from the instance repository unchecked. An attacker
 cannot strip the field: the answer comes over the same mutual TLS. An older
-worker does not ask, and gets no database.
+worker ignores it.
 
 ### The server
 
 A new `Repository` method reads `<root>/<arch>/<name>.db.tar.gz`, and
 `job_descriptor::descriptor` (`aurcache-utils/src/job_descriptor.rs:14-19`)
-puts it in `sync_db_base64` when the claim asks, beside the package row,
+puts it in `sync_db_base64`, beside the package row,
 settings and mirrorlist file that it reads already.
 
 - **No lock.** The read must never take `Repository`'s lock, which a publish
@@ -189,10 +182,11 @@ already use; `aurcache-utils` and the static agent gain it.
 
 ### The worker
 
-The runner asks for the database when its executor installs one and the
-worker has a repository section. A new `Executor` method says whether it
-does (no by default), so the demo worker does not ask. With a database in
-the job, a new `RepoSection` method gives the build's section with
+A new `Executor` method says whether the executor installs the database
+(no by default, so the demo worker ignores it). When one does and the job
+carries no database, the runner warns once per registration that the
+server is older and its builds install from the instance repository
+unchecked. With a database in the job, a new `RepoSection` method gives the build's section with
 `Usage = Search Install` in place of any `Usage` line that it has: pacman
 ORs repeated `Usage` lines (`src/pacman/conf.c:1023-1052`), so a template
 with `Usage = All` would otherwise restore `Sync`. AURCache's own template
@@ -229,7 +223,7 @@ package's doing, and `MAX_ATTEMPTS` bounds the retries.
   (`aurcache-build-agent/src/spec.rs:44-46`), where the agent's `SyncDb`
   holds the section's name and the archive in base64. `spec::for_job`, which
   both workers call, fills it from the job and the worker's section, and
-  takes the section with the `Usage` line
+  takes the section that the `RepoSection` method rewrote
   (`aurcache-worker-container/src/spec.rs:22-59`).
 - **In the spec, not as a third file.** The Docker worker writes the spec
   into the build's directory (`aurcache-worker-container/src/input.rs:14-19`),
@@ -300,15 +294,13 @@ package's doing, and `MAX_ATTEMPTS` bounds the retries.
 
 Regressions go into the existing suites.
 
-- **Unit tests** in each crate: the fixtures, a claim with and without
-  `wants_sync_db`, the runner's request and warning, the `RepoSection`
+- **Unit tests** in each crate: the fixtures, a claim that carries the
+  database, the runner's warning, the `RepoSection`
   method's `Usage` line (replacing one that the template has),
   `spec::for_job` and the interface sample, and `INTERFACE`
   (`build.rs:225-229`), `DEVTOOLS_ENV` and `write_configs`.
 - **`scripts/test-build-agent.sh`**: the repository that stands for
-  AURCache's (`thief`, leg 2) is given to the build as `sync_db`. Leg 4,
-  which runs leg 1 again in arm64 under emulation with no repository
-  (`scripts/test-build-agent.sh:28-29`), gets one too. Two checks: the HTTP
+  AURCache's (`thief`, leg 2) is given to the build as `sync_db`. Two checks: the HTTP
   server's `repo.db` lists another version of the dependency, and the build
   installs the one that `sync_db` lists (behaviour 2); a dependency whose
   bytes differ from what `sync_db` describes ends in `Setup { Dependencies }`
@@ -328,20 +320,18 @@ Regressions go into the existing suites.
 
 Each one builds and passes its tests alone, after #516.
 
-1. **The protocol fields and the server**, with the fixtures and
-   `docs/docs/workers/protocol.md`. No worker asks yet.
+1. **The protocol field and the server**, with the fixtures and
+   `docs/docs/workers/protocol.md`. No worker installs it yet.
 2. **The container workers**: the `Executor` and `RepoSection` methods, the
-   runner's request, `BuildSpec::sync_db` with its sample, the agent's
+   runner's warning, `BuildSpec::sync_db` with its sample, the agent's
    install and the `test-build-agent.sh` legs. `docs/docs/workers/docker.md`
    and `kubernetes.md` say that an older pinned agent fails builds that need
-   the instance repository.
+   the instance repository, and the "Limits" bullet in
+   `docs/docs/Configuration/pacman-repo.md` (`:315-316`) says what container
+   workers check.
 3. **The chroot worker**: `AURCACHE_SYNC_DB`, the patch with
-   `INTERFACE = "4"`, and the `test-sandbox.sh` checks. The "Limits" bullet
-   in `docs/docs/Configuration/pacman-repo.md` (`:315-316`) says what workers
-   check and that it takes a server and a worker that both have this.
-
-PRs 2 and 3 ship in the same release, since that docs bullet is out of date
-between them.
+   `INTERFACE = "4"`, and the `test-sandbox.sh` checks. That "Limits" bullet
+   extends to the chroot worker.
 
 ## Known limitations
 
@@ -354,9 +344,9 @@ between them.
 - **Builds can still be failed**, by an attacker on the path who refuses a
   dependency or serves other bytes, or by a same-file-name rebuild; a
   checksum refusal is `Failed`, not queued again ([Timing](#timing)).
-- **An older worker or server keeps today's behaviour.** The server sees
-  which workers ask for the database, but not whether an older, pinned agent
-  installed it; such an agent fails builds that need the instance
+- **An older worker or server keeps today's behaviour.** The server cannot
+  tell which workers install the database, nor whether an older, pinned
+  agent did; such an agent fails builds that need the instance
   repository, rather than installing from it unchecked.
 - **A `pacman_conf` that moves `DBPath` fails its builds closed**: pacman
   warns that the database is missing, and the install fails. In the chroot
