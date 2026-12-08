@@ -807,7 +807,7 @@ fn RepositorySigningSection() -> Element {
                 // Wrapped rather than scrolled: a line as long as these sets
                 // the width of every card in its column on a phone otherwise.
                 pre { class: "font-mono text-xs bg-base-200 rounded p-2 whitespace-pre-wrap break-all",
-                    "{commands.add}\n{commands.lsign}\n"
+                    "{commands.add} &&\n{commands.lsign}\n"
                 }
                 a { class: "link link-primary text-sm", href: "{key_url}", "Download the public key" }
             }
