@@ -1,10 +1,9 @@
 # Signed packages and a signed repository
 
 Status: **In progress** (server-side signing of packages and databases, the
-backfill, key publication, CLI and web UI are done; rotation, a keyring
-package and a staged rollout are open; a separate design proposes that
-workers take the repository database from the server — see
-[What is left](#what-is-left))
+backfill, key publication, CLI and web UI are done; rotation, workers
+checking what they install, a keyring package and a staged rollout are open
+— see [What is left](#what-is-left))
 · Last updated: 2026-12-07
 
 Upstream issue: Lukas-Heiligenbrunner/AURCache#274 ("Feature: Signed packages &
@@ -647,8 +646,8 @@ pacman makes of the server's output without workers.
 
 ## What is left
 
-- **Workers taking the repository database from the server**, so that
-  builds check what they install from this repository ([Workers](#workers)).
+- **Workers checking what they install** from this repository, proposed in
+  `design/proposed/worker-repository-database.md` ([Workers](#workers)).
 - **Rotation** as an operation -- a rotate-key command, more than one signing
   subkey and the handover between them, and certifying the new key with the
   old one ([Rotation](#rotation)).

@@ -42,22 +42,31 @@ from two places, and neither is authenticated:
   mirrorlist.
 
 So someone on the path between a worker and either source can serve another
-dependency; on a compose or cluster deployment, most likely another container
-on the same network, such as a hostile build. The build installs it as root,
-and the server publishes whatever the build produced, signed if it signs.
-Signing protects clients from that attacker, but not builds.
+dependency. The build installs it as root, and the server publishes whatever
+the build produced, signed if it signs. Signing protects clients from that
+attacker, but not builds.
+
+That someone is not a build. A build container keeps seven capabilities,
+none of them `NET_RAW` or `NET_ADMIN` (`aurcache-build-agent/src/layout.rs:8-16`,
+`aurcache-worker-docker/src/container.rs:74`), its build user has none, a
+chroot build sits behind the worker's firewall
+(`aurcache-worker/src/build_firewall.rs`), and a Kubernetes build behind the
+NetworkPolicy. It is another workload or host on the worker's network with
+ordinary privileges (Docker grants `NET_RAW` by default, which is enough to
+spoof ARP), or the network itself.
 
 pacman takes a name from the first section that has it
-(`lib/libalpm/deps.c:645-680`). So an attacker on a mirror path alone can also
+(`lib/libalpm/deps.c:645-680`). So an attacker on a mirror path can also
 replace a dependency from the instance repository, by adding an entry of the
-same name to an official database such as `core.db`.
-
-This design protects dependencies from the instance repository against an
-attacker on the path to that repository, not against one on a mirror path.
-That is the official packages' gap, and separate work closes it: an
-`https`-only filter for mirror ranking (a small PR), and verifying the
-official repositories in builds (a design of its own, with each builder
-image's keyring, Arch Linux ARM's keys and emulated builds to settle).
+same name to an official database such as `core.db`. An attacker on the
+worker's network is usually on the path to plain-HTTP mirrors too.
+**Against that attacker, this design counts only where the official mirrors
+are `https`, or once builds verify the official repositories.** Today that is
+only a deployment whose operator gave its workers an `https`-only
+mirrorlist. Separate work closes that gap: an `https`-only filter for mirror
+ranking (a small PR), and verifying the official repositories in builds (a
+design of its own, with each builder image's keyring, Arch Linux ARM's keys
+and emulated builds to settle).
 
 ## What pacman does with a sync database
 
@@ -109,23 +118,17 @@ only with it is the job protocol closed to an attacker on the path.
 pub struct ClaimRequest {
     pub mirrorlist: MirrorlistPreference,
     /// Whether the worker installs the repository database that a job
-    /// carries ([`JobDescriptor::sync_db`]).
+    /// carries ([`JobDescriptor::sync_db_base64`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wants_sync_db: bool,
 }
 
 pub struct JobDescriptor {
     // ...
-    /// The database of the build's repository, for a worker that asked.
+    /// The instance repository's `<name>.db.tar.gz` for the build's
+    /// platform, as published, in standard base64; for a worker that asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sync_db: Option<SyncDb>,
-}
-
-pub struct SyncDb {
-    /// The `pacman.conf` section that it is the database of.
-    pub repo: String,
-    /// `<repo>.db.tar.gz` as published, in standard base64.
-    pub archive_base64: String,
+    pub sync_db_base64: Option<String>,
 }
 ```
 
@@ -135,12 +138,13 @@ protocol 1 allows them (`aurcache-common/src/worker.rs:15-16`).
 want the database, as it already carries the required
 `ClaimRequest::mirrorlist` (`worker.rs:220-224`). Each field gets a fixture
 under `aurcache-common/tests/fixtures/worker-protocol/1/` and a line in
-`docs/docs/workers/protocol.md`. `SyncDb::repo` names the section, so the
-field carries over to `design/proposed/build-targets.md` and
-`multiple-repositories.md`, where a job names its repository.
+`docs/docs/workers/protocol.md`. Under protocol 1 a worker has one
+repository section and knows its name, so the database needs none. The next
+protocol's `JobRepository` (`design/proposed/build-targets.md:157-169`)
+carries the database for its repository.
 
 **Older peers.** An older server ignores `wants_sync_db` and sends no
-`sync_db`. The worker then builds as today, and warns once per registration
+database. The worker then builds as today, and warns once per registration
 that its builds install from the instance repository unchecked. An attacker
 cannot strip the field: the answer comes over the same mutual TLS. An older
 worker does not ask, and gets no database.
@@ -149,9 +153,8 @@ worker does not ask, and gets no database.
 
 A new `Repository` method reads `<root>/<arch>/<name>.db.tar.gz`, and
 `job_descriptor::descriptor` (`aurcache-utils/src/job_descriptor.rs:14-19`)
-puts it in `sync_db` when the claim asks, beside the package row, settings
-and mirrorlist file that it reads already. `repo` is the repository's name,
-which `repo_template`'s section has too.
+puts it in `sync_db_base64` when the claim asks, beside the package row,
+settings and mirrorlist file that it reads already.
 
 - **No lock.** The read must never take `Repository`'s lock, which a publish
   holds through its renames, and needs none: an update writes each database
@@ -188,10 +191,13 @@ already use; `aurcache-utils` and the static agent gain it.
 
 The runner asks for the database when its executor installs one and the
 worker has a repository section. A new `Executor` method says whether it
-does (no by default), so the demo worker does not ask. With `job.sync_db`, a
-new `RepoSection` method gives the build's section with one more line, and
-the section that the client keeps stays as rendered
-(`aurcache-worker-core/src/repo.rs:61-137`):
+does (no by default), so the demo worker does not ask. With a database in
+the job, a new `RepoSection` method gives the build's section with
+`Usage = Search Install` in place of any `Usage` line that it has: pacman
+ORs repeated `Usage` lines (`src/pacman/conf.c:1023-1052`), so a template
+with `Usage = All` would otherwise restore `Sync`. AURCache's own template
+has none (`aurcache-api/src/worker.rs:100`). The section that the client
+keeps stays as rendered (`aurcache-worker-core/src/repo.rs:61-137`):
 
 ```
 [repo]
@@ -205,34 +211,25 @@ and each package is checked against it. Packages still come from the
 `Server =` line, over plain HTTP. Leaving out `Sync` is what matters:
 `pacman -Sy` then never replaces the database (behaviour 2). Leaving out
 `Upgrade` is belt and braces, since both workers already upgrade the image
-with a configuration that has no instance section (`repo.rs:262-270`,
-`BuildSpec::pacman_upgrade_conf` at `aurcache-build-agent/src/spec.rs:31-33`).
+with a configuration that has no instance section: the chroot worker with
+the job's `pacman_conf` as sent (`aurcache-worker/src/devtools.rs:584-588`),
+the container workers with `BuildSpec::pacman_upgrade_conf`
+(`aurcache-build-agent/src/spec.rs:31-33`).
 
-The same method refuses a `repo` that is not the section's name or not one
-path component. That is the one check of the name: both kinds of worker go
-through it before anything is written, and the agent and the patched script
-take the name as given. Under protocol 1 the section comes from the same
-server's template, so a mismatch is practically impossible. It ends the job
-as `Interrupted` before it starts, as does an archive that does not decode
-(in the container workers, the agent's `Config` step,
-`aurcache-worker-container/src/outcome.rs:102-105`). Neither is the
-package's doing, so `Failed`, which is never queued again, would be wrong; a
-retry can reach a worker that registered since, and `MAX_ATTEMPTS` bounds it.
-
-The file goes in as `<DBPath>/sync/<repo>.db`, before pacman first runs in
-the build. The container workers take `DBPath` from the build's own
-configuration, so a `pacman_conf` with its own `DBPath` keeps working there.
-The chroot worker keeps the fixed `/var/lib/pacman/`: host root writes the
-file into the copy, where `DBPath = /../../x` would put it outside, and the
-patched script's dependency check already assumes the default
-(`patch-makechrootpkg.py:370`).
+The file goes in as `/var/lib/pacman/sync/<repo>.db`, under the worker's own
+section name, before pacman first runs in the build. An archive that does
+not decode ends the job as `Interrupted` before it starts (in the container
+workers, the agent's `Config` step,
+`aurcache-worker-container/src/outcome.rs:102-105`): it is not the
+package's doing, and `MAX_ATTEMPTS` bounds the retries.
 
 #### Container workers: Docker, Kubernetes, hybrid
 
-- `BuildSpec` gains `sync_db: Option<SyncDb>`, the protocol's type, as
-  `vcs_sources` reuses `JobVcsSource` (`aurcache-build-agent/src/spec.rs:7`),
-  optional as `ssh` is (`spec.rs:44-46`). `spec::for_job`, which both workers
-  call, copies it and takes the section with the `Usage` line
+- `BuildSpec` gains `sync_db: Option<SyncDb>`, optional as `ssh` is
+  (`aurcache-build-agent/src/spec.rs:44-46`), where the agent's `SyncDb`
+  holds the section's name and the archive in base64. `spec::for_job`, which
+  both workers call, fills it from the job and the worker's section, and
+  takes the section with the `Usage` line
   (`aurcache-worker-container/src/spec.rs:22-59`).
 - **In the spec, not as a third file.** The Docker worker writes the spec
   into the build's directory (`aurcache-worker-container/src/input.rs:14-19`),
@@ -241,9 +238,9 @@ patched script's dependency check already assumes the default
   input would change the hand-in stream, which is the next interface
   (`aurcache-build-agent/src/handin.rs:1-8`).
 - The agent's `configure_pacman` (`agent/build/mod.rs:309-321`), in the root
-  step, writes the job's `pacman.conf`, asks `pacman-conf DBPath`, and writes
-  the decoded archive to `<DBPath>/sync/<repo>.db`. The `pacman -Sy` that
-  follows skips it and syncs the other repositories (`:344-347`).
+  step, writes the job's `pacman.conf` and the decoded archive. The
+  `pacman -Sy` that follows skips it and syncs the other repositories
+  (`:344-347`).
 - **Interface 1 stays.** The field is optional, and
   `tests/fixtures/interface-1/spec.json` gains a sample that carries it. An
   agent older than its worker ignores the field, so a build that needs a
@@ -255,23 +252,14 @@ patched script's dependency check already assumes the default
 
 #### The chroot worker
 
-- **The reconcile reads the claim's database.** Before each build, the
-  worker reconciles its shared package cache against `repo.db`
-  (`aurcache-worker/src/job.rs:233-252`), which `RepoDbs` fetches over HTTP
-  (`aurcache-worker/src/repo_db.rs:28-97`). With `job.sync_db` it parses the
-  claim's bytes instead (`cache::parse_repo_db`, `cache.rs:1107`), so the
-  cache and the build agree on one authenticated database; if they do not
-  parse, the reconcile is skipped with a warning, never falling back to
-  `RepoDbs`. With several jobs at once, a job claimed earlier reconciles
-  against an older database, and can remove a newer file that another job
-  has promoted since (`cache.rs:684-700`). That costs a download, never
-  safety: pacman checks every file.
-- **The promote keeps its HTTP fetch.** After the build, the worker checks
-  what it promotes into the shared cache against a fresh `repo.db`
-  (`job.rs:683`, `cache.rs:595`), a view fresher than the claim's. That fetch
-  only decides what the cache keeps: a forged answer can drop a good file,
-  which costs a download, or keep a stale one, which the next reconcile
-  hashes again and pacman refuses at install, as today.
+- **The shared cache keeps its HTTP fetch.** Before each build the worker
+  reconciles its shared package cache against `repo.db`, and after it
+  checks what it promotes into the cache against a fresh one, both fetched
+  over HTTP by `RepoDbs` (`aurcache-worker/src/job.rs:237`, `:683`,
+  `aurcache-worker/src/repo_db.rs:28-97`). Those fetches only decide what the
+  cache keeps, and pacman checks every file that it installs: a forged
+  answer can drop a good file, which costs a download, or keep a stale one,
+  which pacman refuses at install, as today.
 - `devtools::write_configs` (`devtools.rs:566-598`) writes the decoded
   archive into the job's config directory as `<repo>.db`, and the worker
   passes its path as `AURCACHE_SYNC_DB`, in `DEVTOOLS_ENV`
@@ -282,14 +270,6 @@ patched script's dependency check already assumes the default
   `install -Dm644 "$AURCACHE_SYNC_DB" "$copydir/var/lib/pacman/sync/${AURCACHE_SYNC_DB##*/}"`,
   and refuses it without `AURCACHE_PACMAN_CONF`. The dependencies are then
   downloaded and installed against it (`:316-399`).
-- **A moved `DBPath` is refused up front.** The chroot worker does not
-  support a `DBPath` other than `/var/lib/pacman/` today, and with this
-  design one would fail later, as a misleading missing database. So whenever
-  it installs the job's configuration, the script reads `DBPath` with
-  `pacman-conf`, as it reads `CacheDir` (`:292-293`), and dies with a message
-  that names it. The chroot worker reports that exit as `Failed`
-  (`aurcache-worker-core/src/report.rs:41-56`), which is honest: the setting
-  is the package's or the operator's, and a retry would end the same way.
 - `INTERFACE` becomes `"4"` in both places (`patch-makechrootpkg.py:59`,
   `aurcache-worker/src/build.rs:37`), and the worker refuses to start with a
   script of interface 3. `build-once` has no instance repository, and does
@@ -322,23 +302,21 @@ Regressions go into the existing suites.
 
 - **Unit tests** in each crate: the fixtures, a claim with and without
   `wants_sync_db`, the runner's request and warning, the `RepoSection`
-  method's line and refusals, `spec::for_job` and the interface sample, the
-  reconcile's choice of database, and `INTERFACE` (`build.rs:225-229`),
-  `DEVTOOLS_ENV` and `write_configs`.
+  method's `Usage` line (replacing one that the template has),
+  `spec::for_job` and the interface sample, and `INTERFACE`
+  (`build.rs:225-229`), `DEVTOOLS_ENV` and `write_configs`.
 - **`scripts/test-build-agent.sh`**: the repository that stands for
   AURCache's (`thief`, leg 2) is given to the build as `sync_db`. Leg 4,
   which runs leg 1 again in arm64 under emulation with no repository
-  (`scripts/test-build-agent.sh:28-29`), gets one too. Three checks: the HTTP
+  (`scripts/test-build-agent.sh:28-29`), gets one too. Two checks: the HTTP
   server's `repo.db` lists another version of the dependency, and the build
   installs the one that `sync_db` lists (behaviour 2); a dependency whose
   bytes differ from what `sync_db` describes ends in `Setup { Dependencies }`
-  (behaviour 1, in a new leg that stops before makepkg); with a `DBPath` in
-  the configuration, the file lands under it and the build installs from it.
+  (behaviour 1, in a new leg that stops before makepkg).
 - **`scripts/test-sandbox.sh`**: the patched script is run with
   `AURCACHE_SYNC_DB`, and its local repository (`file:///srv/aurcache`,
-  `test-sandbox.sh:172`) gets the first two checks, the second failing at
-  `pacman -Sw`. The script refuses `AURCACHE_SYNC_DB` alone, and a
-  configuration whose `DBPath` is not the default, with a message naming it.
+  `test-sandbox.sh:172`) gets the same two checks, the second failing at
+  `pacman -Sw`. The script refuses `AURCACHE_SYNC_DB` alone.
 - **The kind suite**: its `repository` leg (`kube-e2e-app` against
   `kube-e2e-dep`, `tests/e2e/topologies/kube/run.sh:642-650`) then runs
   through the claim, `receive` and the agent. The PR runs it with the
@@ -357,12 +335,13 @@ Each one builds and passes its tests alone, after #516.
    install and the `test-build-agent.sh` legs. `docs/docs/workers/docker.md`
    and `kubernetes.md` say that an older pinned agent fails builds that need
    the instance repository.
-3. **The chroot worker**: the reconcile, `AURCACHE_SYNC_DB`, the patch with
-   `INTERFACE = "4"` and its `DBPath` check, and the `test-sandbox.sh`
-   checks. The "Limits" bullet in `docs/docs/Configuration/pacman-repo.md`
-   (`:315-316`) says what workers check and that it takes a server and a
-   worker that both have this, and
-   `docs/docs/workers/split-chroot.md` that a moved `DBPath` is refused.
+3. **The chroot worker**: `AURCACHE_SYNC_DB`, the patch with
+   `INTERFACE = "4"`, and the `test-sandbox.sh` checks. The "Limits" bullet
+   in `docs/docs/Configuration/pacman-repo.md` (`:315-316`) says what workers
+   check and that it takes a server and a worker that both have this.
+
+PRs 2 and 3 ship in the same release, since that docs bullet is out of date
+between them.
 
 ## Known limitations
 
@@ -375,14 +354,17 @@ Each one builds and passes its tests alone, after #516.
 - **Builds can still be failed**, by an attacker on the path who refuses a
   dependency or serves other bytes, or by a same-file-name rebuild; a
   checksum refusal is `Failed`, not queued again ([Timing](#timing)).
-- **An entry without `%SHA256SUM%` installs unchecked**, as under `Never`
-  today; only a database that the server did not write can have such an
-  entry.
 - **An older worker or server keeps today's behaviour.** The server sees
   which workers ask for the database, but not whether an older, pinned agent
   installed it; such an agent fails builds that need the instance
   repository, rather than installing from it unchecked.
-- **The chroot worker refuses a moved `DBPath`**, which it never supported.
+- **A `pacman_conf` that moves `DBPath` fails its builds closed**: pacman
+  warns that the database is missing, and the install fails. In the chroot
+  worker, host root writes the file into the copy, so its path is fixed by
+  design.
+- **A section that an operator added to the `pacman_conf` setting**, which
+  points at the instance repository under another name, stays unchecked
+  (`aurcache-utils/src/job_config.rs:91-97`).
 - **A copy of the repository that lags the server.** A worker whose
   `AURCACHE_REPO_URL` points at a mirror or a cache gets a database that can
   list files that the copy does not have yet. Such a build fails, where today
