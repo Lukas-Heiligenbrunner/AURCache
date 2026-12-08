@@ -88,13 +88,48 @@ prints the commands and writes no new section, since pacman would refuse it
 until the key is trusted; pass `--siglevel` to write it regardless. A section
 already in `pacman.conf` is left as it is, its `SigLevel` included.
 
-Before adding the key, `--install` reads what the server serves with
-`gpg --show-keys`, and adds nothing unless it holds exactly one primary key and
-that key has the reported fingerprint; the commands that it prints for trusting
-the key by hand check the same. Without that check,
+Where nobody is there to answer — a Dockerfile, a provisioning script, CI —
+name the key you trust:
+
+```bash
+aurcli repo config --install --trust-key <fingerprint>
+```
+
+It trusts the key without asking if the server reports that fingerprint (40
+hex digits, as the Settings page or the server's log shows them). It refuses
+before fetching the key if the server reports another key, does not sign, or
+cannot be asked. It also refuses while the server reports that it is still
+signing what it published earlier: the stanza would then say
+`SigLevel = Optional TrustAll` on the server's word alone, and accept unsigned
+packages.
+Retry once the server is done, or, for a new section, pass `--siglevel` to
+choose the level yourself. A section already in `pacman.conf` keeps its
+`SigLevel`, even `Optional TrustAll`: `--trust-key` then only trusts the key,
+so set `SigLevel = Required` in that section yourself.
+
+`--yes` answers the prompt without comparing anything: it trusts whatever key
+the server reports, and prints the fingerprint for the log. Use it only on a
+network you know is safe right now, such as when setting up a machine on your
+own LAN. Like `--trust-key`, it refuses a server that cannot be asked. A
+server that reports no signing gets an unsigned `SigLevel = Optional TrustAll`
+stanza, with no key trusted. A server that reports that it is still signing
+what it published earlier gets a `SigLevel = Optional TrustAll` stanza, which
+accepts unsigned packages; use `--trust-key`, or pass `--siglevel`, to rule
+that out.
+
+However the key is approved, `--install` reads what the server serves with
+`gpg --show-keys` first, and adds nothing unless it holds exactly one primary
+key and that key has the reported fingerprint; the commands that it prints for
+trusting the key by hand check the same. Without that check,
 `pacman-key --lsign-key` would trust another key that merely carries the
 reported one as a subkey. A served secret key is refused too: a server never
 serves one unless its key has leaked.
+
+Before adding the key, `--install` runs `pacman-key --init`. A fresh
+`archlinux` container's keyring has no local secret key for `--lsign-key` to
+sign with, and `--init` creates one. In a keyring that already has one, it
+creates no key; it only adds pacman's default GnuPG options that are missing,
+and resets the keyring's permissions.
 
 `--offline` asks nothing, so it writes `SigLevel = Optional TrustAll` and
 trusts no key; against a signed repository, trust it by hand
@@ -143,10 +178,11 @@ directory without running the server, and a stale or swapped `repo.db`.
 ### Turning it on
 
 1. Set `AURCACHE_SIGN=true` on the server and restart it.
-2. On every client, trust the key: `aurcli repo config --install`, or by hand,
-   with the fingerprint that the server logs or the Settings page shows. The
-   first command adds the key only if the server serves that key and no other
-   (see [Let the CLI fill it in](#let-the-cli-fill-it-in)), and leaves
+2. On every client, trust the key: `aurcli repo config --install` (with
+   `--trust-key <fingerprint>` in a script), or by hand, with the fingerprint
+   that the server logs or the Settings page shows. The first command adds the
+   key only if the server serves that key and no other (see
+   [Let the CLI fill it in](#let-the-cli-fill-it-in)), and leaves
    `aurcache-key.asc` in the current directory:
 
    ```bash
