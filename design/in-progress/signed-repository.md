@@ -1,9 +1,10 @@
 # Signed packages and a signed repository
 
 Status: **In progress** (server-side signing of packages and databases, the
-backfill, key publication, CLI and web UI done; rotation, workers verifying,
-a keyring package and a staged rollout open — see [What is left](#what-is-left))
-· Last updated: 2026-11-21
+backfill, key publication, CLI and web UI are done; rotation, workers
+checking what they install, a keyring package and a staged rollout are open
+— see [What is left](#what-is-left))
+· Last updated: 2026-12-07
 
 Upstream issue: Lukas-Heiligenbrunner/AURCache#274 ("Feature: Signed packages &
 repo"). It asks for three things:
@@ -557,12 +558,15 @@ A signature is only as useful as the client's way of knowing the key.
 ### Workers
 
 Not built. Workers install dependencies from this repository with
-`SigLevel = Never`, both in the job's `pacman.conf` and in the worker
-template. The job config should carry the fingerprint, and the worker import
-the key into the chroot's keyring and require signatures from the repository.
-That closes the same man-in-the-middle gap for the build pipeline. It touches
-the worker protocol (an optional field) and every worker kind, so it is its
-own change.
+`SigLevel = Never`, over plain HTTP unless the public URL is `https`.
+`design/proposed/worker-repository-database.md` proposes that the server
+send the repository's database with each job, over the worker protocol's
+mutual TLS, and that the worker install it in the build, so that pacman
+checks each dependency from this repository against the checksum that the
+database lists. That does not depend on signing, and protects instances that
+do not sign too. It covers an attacker only on the path to this repository:
+one who is also on the path to a plain-HTTP official mirror can still shadow
+a dependency through it, as that design says.
 
 ---
 
@@ -643,8 +647,8 @@ pacman makes of the server's output without workers.
 
 ## What is left
 
-- **Workers verifying** the repository they install dependencies from
-  ([Workers](#workers)).
+- **Workers checking what they install** from this repository, proposed in
+  `design/proposed/worker-repository-database.md` ([Workers](#workers)).
 - **Rotation** as an operation -- a rotate-key command, more than one signing
   subkey and the handover between them, and certifying the new key with the
   old one ([Rotation](#rotation)).
