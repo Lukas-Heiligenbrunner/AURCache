@@ -395,9 +395,7 @@ async fn plan_dependency_recursive(
 /// Insert `pkgbase` and every AUR dependency it needs as dependency-only rows
 /// of `dependent`, returning the pkgbases actually inserted.
 ///
-/// Rows only: nothing is queued. The update flow builds what it inserted
-/// through its own dependency readiness check; anything else wants
-/// [`add_dependency`].
+/// Rows only: queues no build. [`add_dependency`] queues the first builds too.
 pub async fn insert_dependency(
     services: &Services,
     dependent: &packages::Model,

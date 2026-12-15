@@ -336,6 +336,7 @@ async fn package_update_inner(
 
     // With the update, it's possible some dependencies are no longer needed.
     collect_dropped(services, pkg_model.id, &former).await?;
+    update_unbuilt(services, &graph, trigger, visited, &pkg_model.name).await?;
 
     let queued_commits = resolve_vcs_commits(&sourceinfo, &pkgbuild).await;
     let mut requested = pkg_model.clone();
@@ -492,7 +493,8 @@ pub(crate) async fn announce_unblocked(services: &Services, ids: &[i32]) {
 
 /// Resolve an edit before committing its configuration, edges and queue state.
 /// Source fetching and dependency insertion happen before the write transaction.
-/// Orphan cleanup is best effort after commit; it must not report a saved edit as failed.
+/// Updating the dependencies that have no build and orphan cleanup are best
+/// effort after commit; they must not report a saved edit as failed.
 pub async fn edit_package(
     services: &Services,
     original: &packages::Model,
@@ -535,13 +537,26 @@ pub async fn edit_package(
     .update(&txn)
     .await?;
     let mut unblocked = Vec::new();
-    if let Some(graph) = graph {
-        sync_dependency_rows(&txn, original.id, &graph).await?;
+    if let Some(graph) = &graph {
+        sync_dependency_rows(&txn, original.id, graph).await?;
         unblocked = crate::worker_complete::resync_pending_builds(&txn, original.id).await?;
     }
     aurcache_db::helpers::builds::refresh_package_status(&txn, original.id).await?;
     txn.commit().await?;
     announce_unblocked(services, &unblocked).await;
+    if let Some(graph) = &graph
+        && let Err(error) = update_unbuilt(
+            services,
+            graph,
+            BuildTrigger::User,
+            // The edited package queues no build here, even through a cycle.
+            &mut HashSet::from([original.id]),
+            &proposed.name,
+        )
+        .await
+    {
+        warn!("package edit saved, but not all of its unbuilt dependencies were queued: {error:#}");
+    }
     if graph_changed && let Err(error) = collect_dropped(services, original.id, &former).await {
         warn!("package edit saved, but orphan cleanup failed: {error:#}");
     }
@@ -756,25 +771,55 @@ async fn prepare_dependencies_for_platform(
 
         // A dependency whose last build failed is not auto-retried.
         if !has_pending_build && dep_info.package.status != BuildState::Failed {
-            let results = package_update_inner(
-                services,
-                dep_info.package.clone(),
-                Rebuild::Always,
-                trigger,
-                visited,
-            )
-            .await?
-            .builds();
-            if !results.is_empty() {
-                services.activity.emit(
-                    queued(&dep_info.package.name, QueueCause::Dependency, &results)
-                        .needed_by(needed_by),
-                );
-            }
+            update_dependency(services, &dep_info.package, trigger, visited, needed_by).await?;
         }
     }
 
     Ok(pending)
+}
+
+/// Update `dep`, which `needed_by` depends on: build it on every platform, and
+/// whatever it needs first.
+async fn update_dependency(
+    services: &Services,
+    dep: &packages::Model,
+    trigger: BuildTrigger,
+    visited: &mut HashSet<i32>,
+    needed_by: &str,
+) -> anyhow::Result<()> {
+    let results = package_update_inner(services, dep.clone(), Rebuild::Always, trigger, visited)
+        .await?
+        .builds();
+    if !results.is_empty() {
+        services
+            .activity
+            .emit(queued(&dep.name, QueueCause::Dependency, &results).needed_by(needed_by));
+    }
+    Ok(())
+}
+
+/// Update each dependency in `graph` that has no build at all, such as one
+/// that resolution inserted as rows only. The readiness check builds a
+/// dependency only for a build of the parent, so nothing else queues its first
+/// build when the parent queues none. Each update reaches the dependency's own
+/// dependencies. A dependency marked failed is left alone, as the readiness
+/// check leaves it: its status outlives a failed build deleted by hand.
+async fn update_unbuilt(
+    services: &Services,
+    graph: &HashMap<String, DepInfo>,
+    trigger: BuildTrigger,
+    visited: &mut HashSet<i32>,
+    needed_by: &str,
+) -> anyhow::Result<()> {
+    let ids: Vec<i32> = graph.values().map(|dep| dep.package.id).collect();
+    let built = aurcache_db::helpers::builds::packages_with_builds(&services.db, &ids).await?;
+    for dep in graph.values() {
+        if built.contains(&dep.package.id) || dep.package.status == BuildState::Failed {
+            continue;
+        }
+        update_dependency(services, &dep.package, trigger, visited, needed_by).await?;
+    }
+    Ok(())
 }
 
 /// What to build and its resolved dependency graph.
@@ -1011,7 +1056,7 @@ mod tests {
     use sea_orm::DatabaseConnection;
     use sea_orm::{
         ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
-        Set,
+        QueryOrder, Set,
     };
     use serde_json::json;
     use std::fs;
@@ -2496,5 +2541,201 @@ mod tests {
             proposed.platforms
         );
         assert_eq!(Dependencies::find().count(&db).await.unwrap(), 0);
+    }
+
+    /// A package, `parent`, whose source declares `newdep` and whose rows do
+    /// not yet. `newdep` needs `lib>=2.0`; `lib` is at 2.0.0 in the AUR, and
+    /// tracked and built at 1.0.0.
+    struct NewDep {
+        db: DatabaseConnection,
+        services: Services,
+        parent: packages::Model,
+        _server: MockServer,
+        _repos: tempfile::TempDir,
+        _aur_root: tempfile::TempDir,
+        _checkouts: tempfile::TempDir,
+    }
+
+    async fn new_dep() -> NewDep {
+        let server = MockServer::start().await;
+        let TestClient { client, _repos } =
+            client_with_empty_official_repos(format!("{}/rpc/v5", server.uri())).await;
+        let db = aurcache_db::testing::memory_db().await;
+        let aur_root = tempdir().unwrap();
+        create_aur_git_repo(aur_root.path(), "parent", "1.0.0", &["newdep"]);
+        create_aur_git_repo(aur_root.path(), "newdep", "1.0.0", &["lib>=2.0"]);
+        create_aur_git_repo(aur_root.path(), "lib", "2.0.0", &[]);
+        Mock::given(method("GET"))
+            .and(path("/rpc/v5/info"))
+            .and(query_param("arg[]", "newdep"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(multiinfo_json(vec![rpc_deps_json(
+                    "newdep",
+                    "newdep",
+                    &["lib>=2.0"],
+                    &[],
+                    "1.0.0",
+                )])),
+            )
+            .mount(&server)
+            .await;
+        built_package(&db, "lib", false).await;
+        let TestStore { store, _checkouts } = test_store(aur_root.path());
+        NewDep {
+            services: services(&db, store, client),
+            parent: package("parent").insert(&db).await,
+            db,
+            _server: server,
+            _repos,
+            _aur_root: aur_root,
+            _checkouts,
+        }
+    }
+
+    /// The statuses of `pkgbase`'s builds on `platform`, oldest first.
+    async fn build_states(
+        db: &DatabaseConnection,
+        pkgbase: &str,
+        platform: Platform,
+    ) -> Vec<BuildState> {
+        let pkg = Packages::find()
+            .filter(packages::Column::Name.eq(pkgbase))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        builds::Entity::find()
+            .filter(builds::Column::PkgId.eq(pkg.id))
+            .filter(builds::Column::Platform.eq(platform))
+            .order_by_asc(builds::Column::Id)
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|b| b.status)
+            .collect()
+    }
+
+    /// A dependency that an up-to-date update inserts is updated as one that
+    /// the parent waits on would be: built, after a rebuild of what it needs.
+    #[tokio::test]
+    async fn an_up_to_date_update_updates_the_dependency_it_inserts() {
+        let NewDep {
+            db,
+            services,
+            parent,
+            ..
+        } = &new_dep().await;
+        build(parent).version("1.0.0-1").insert(db).await;
+
+        let update = package_update(services, parent.clone(), Rebuild::Never, BuildTrigger::User)
+            .await
+            .unwrap();
+
+        assert!(matches!(update, super::Update::UpToDate(_)), "{update:?}");
+        assert_eq!(
+            build_states(db, "newdep", Platform::X86_64).await,
+            [BuildState::WaitingForDeps]
+        );
+        assert_eq!(
+            build_states(db, "lib", Platform::X86_64).await,
+            [BuildState::Successful, BuildState::Enqueued]
+        );
+    }
+
+    /// The same for a dependency that an edit inserts: built on both platforms
+    /// that the edit gives the package, and `lib`, which is tracked for x86_64
+    /// only, rebuilt there.
+    #[tokio::test]
+    async fn an_edit_updates_the_dependency_it_inserts() {
+        let NewDep {
+            db,
+            services,
+            parent,
+            ..
+        } = &new_dep().await;
+        // Any edit that changes the graph's inputs resolves it again.
+        let mut proposed = parent.clone();
+        proposed.platforms = "x86_64;aarch64".parse().unwrap();
+        super::edit_package(services, parent, &proposed)
+            .await
+            .unwrap();
+
+        for platform in [Platform::X86_64, Platform::Aarch64] {
+            assert_eq!(
+                build_states(db, "newdep", platform).await,
+                [BuildState::WaitingForDeps],
+                "{platform}"
+            );
+        }
+        assert_eq!(
+            build_states(db, "lib", Platform::X86_64).await,
+            [BuildState::Successful, BuildState::Enqueued]
+        );
+    }
+
+    /// A dependency row that has no build, whatever left it so, is built by
+    /// the parent's next update, even one that finds the parent current.
+    #[tokio::test]
+    async fn an_up_to_date_update_builds_a_dependency_left_unbuilt() {
+        let NewDep {
+            db,
+            services,
+            parent,
+            ..
+        } = &new_dep().await;
+        crate::package::add::insert_dependency(services, parent, "newdep")
+            .await
+            .unwrap();
+        build(parent).version("1.0.0-1").insert(db).await;
+
+        let update = package_update(services, parent.clone(), Rebuild::Never, BuildTrigger::User)
+            .await
+            .unwrap();
+
+        assert!(matches!(update, super::Update::UpToDate(_)), "{update:?}");
+        assert_eq!(
+            build_states(db, "newdep", Platform::X86_64).await,
+            [BuildState::WaitingForDeps]
+        );
+        assert_eq!(
+            build_states(db, "lib", Platform::X86_64).await,
+            [BuildState::Successful, BuildState::Enqueued]
+        );
+    }
+
+    /// A dependency marked failed is not built, even with no build left.
+    #[tokio::test]
+    async fn an_update_leaves_a_failed_dependency_unbuilt() {
+        let NewDep {
+            db,
+            services,
+            parent,
+            ..
+        } = &new_dep().await;
+        crate::package::add::insert_dependency(services, parent, "newdep")
+            .await
+            .unwrap();
+        let mut newdep = Packages::find()
+            .filter(packages::Column::Name.eq("newdep"))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_active_model();
+        newdep.status = Set(BuildState::Failed);
+        newdep.update(db).await.unwrap();
+        build(parent).version("1.0.0-1").insert(db).await;
+
+        let update = package_update(services, parent.clone(), Rebuild::Never, BuildTrigger::User)
+            .await
+            .unwrap();
+
+        assert!(matches!(update, super::Update::UpToDate(_)), "{update:?}");
+        assert_eq!(build_states(db, "newdep", Platform::X86_64).await, []);
+        assert_eq!(
+            build_states(db, "lib", Platform::X86_64).await,
+            [BuildState::Successful]
+        );
     }
 }
