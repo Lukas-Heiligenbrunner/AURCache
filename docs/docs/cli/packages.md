@@ -22,8 +22,9 @@ aurcli pkg patch hello --no-build-flags         # clear them: build as makepkg d
 aurcli pkg rm hello                     # stop requesting it; delete what nothing needs
 ```
 
-Adding a package resolves its AUR `depends` and `make_depends`, inserts
-dependency links, and enqueues builds leaf-first. `pkg add --from-installed`
+Adding a package resolves its AUR `depends` and `makedepends`, and its
+`checkdepends` unless it builds with `--nocheck` or `--nodeps`. It inserts
+dependency links and enqueues builds leaf-first. `pkg add --from-installed`
 prints what it found and asks before submitting; pass `--yes` to skip the
 prompt in a script.
 

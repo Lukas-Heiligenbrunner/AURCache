@@ -258,9 +258,10 @@ defect this frontend has had was of that kind.
 - Keep changes in the owning crate instead of piling logic into `backend/aurcache`: HTTP schema/handlers
   belong in `aurcache-api`, persistence and migrations in `aurcache-db`, schedulers in
   `aurcache-scheduler`, and package, build and settings logic in `aurcache-utils`.
-- Package addition is dependency-first. `aurcache_utils::package::add` recursively resolves AUR `depends`
-  and `make_depends`, inserts dependency links, marks only the originally requested package as
-  `directly_requested`, and initially enqueues only leaf packages.
+- Package addition is dependency-first. `aurcache_utils::package::add` recursively resolves AUR `depends`,
+  `makedepends` and (unless the build flags skip them) `checkdepends`, inserts dependency links, marks
+  only the originally requested package as `directly_requested`, and initially enqueues only leaf
+  packages.
 - Successful builds fan out through the dependency graph. Once a build is published,
   `aurcache_utils::worker_complete::trigger_dependents` checks recorded dependency constraints and only
   promotes dependents when all dependency builds are ready and version-compatible.

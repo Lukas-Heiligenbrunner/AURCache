@@ -66,6 +66,16 @@ impl Install {
             Self::Dependencies(Checks::Run)
         }
     }
+
+    /// Whether the build installs `checkdepends`: under [`Install::Nothing`]
+    /// it installs none, so they count as skipped.
+    #[must_use]
+    pub fn checks(self) -> Checks {
+        match self {
+            Self::Dependencies(checks) => checks,
+            Self::Nothing => Checks::Skipped,
+        }
+    }
 }
 
 /// The dependencies `srcinfo` declares for a build on `arch`, in the order

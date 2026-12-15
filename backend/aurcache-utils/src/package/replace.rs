@@ -182,7 +182,8 @@ async fn declared_names_for_edge(
     )
     .await
     .map_err(ReplaceError::Unreachable)?;
-    let declared = crate::constraint::DependencySet::of(&deps).map_err(ReplaceError::Internal)?;
+    let declared = crate::constraint::DependencySet::of(&deps, &dependent.build_flags)
+        .map_err(ReplaceError::Internal)?;
 
     let answers = provided_names(
         &current.name,
