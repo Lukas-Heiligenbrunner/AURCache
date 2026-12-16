@@ -10,7 +10,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DbErr, EntityTrait, Order, QueryFilter, QueryOrder, QuerySelect,
     RelationTrait, Select,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use aurcache_common::api::log::BuildRef;
 
@@ -131,6 +131,27 @@ pub async fn pending_build<C: ConnectionTrait>(
         .filter(builds::Column::Status.is_in(BuildState::IN_PROGRESS))
         .one(db)
         .await
+}
+
+/// Those of `pkg_ids` that have at least one build, in any state.
+pub async fn packages_with_builds<C: ConnectionTrait>(
+    db: &C,
+    pkg_ids: &[i32],
+) -> Result<HashSet<i32>, DbErr> {
+    // `IN ()` is not valid SQL everywhere.
+    if pkg_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    Ok(Builds::find()
+        .select_only()
+        .column(builds::Column::PkgId)
+        .distinct()
+        .filter(builds::Column::PkgId.is_in(pkg_ids.iter().copied()))
+        .into_tuple::<i32>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 /// What the most recently *successful* build of `pkg_id` on `platform`, or on
