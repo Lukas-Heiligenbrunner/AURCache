@@ -3,7 +3,7 @@ mod test_git;
 
 use aurcache_activitylog::activity_utils::ActivityLog;
 use aurcache_common::build_state::BuildState;
-use aurcache_db::lists::JsonList;
+use aurcache_db::lists::{BuildFlags, JsonList};
 use aurcache_db::packages::SourceData;
 use aurcache_db::prelude::{Dependencies, Packages};
 use aurcache_db::{builds, dependencies, packages};
@@ -27,6 +27,7 @@ use wiremock::{
 };
 
 use aurcache_utils::package::add::package_add;
+use aurcache_utils::package::update::edit_package;
 use aurcache_utils::services::Services;
 use aurcache_utils::snapshot::SnapshotStore;
 use std::sync::Arc;
@@ -387,6 +388,72 @@ async fn add_pkg_via_rpc(env: &TestEnv, name: &str) -> anyhow::Result<String> {
     .map_err(Into::into)
 }
 
+/// Serve `tested-pkg`, whose `check()` needs the AUR package `test-runner`.
+/// The add reads that from its `.SRCINFO`, not from the RPC answer.
+async fn serve_tested_pkg(env: &TestEnv) {
+    mock_rpc_info(
+        &env.server,
+        "tested-pkg",
+        rpc_deps_json("tested-pkg", "tested-pkg", &[], &[], "1.0.0"),
+    )
+    .await;
+    let srcinfo = "pkgbase = tested-pkg\n\
+         pkgver = 1.0.0\n\
+         pkgrel = 1\n\
+         arch = x86_64\n\
+         checkdepends = test-runner\n\
+         pkgname = tested-pkg\n";
+    let pkgbuild = "pkgname=tested-pkg\npkgver=1.0.0\npkgrel=1\narch=('x86_64')\n\
+         checkdepends=('test-runner')\nsource=()\nsha256sums=()\npackage() {\n  :\n}\n";
+    test_git::create_repo(
+        &env.aur_root.path().join("tested-pkg.git"),
+        &[("PKGBUILD", pkgbuild), (".SRCINFO", srcinfo)],
+    );
+    mock_rpc_info(
+        &env.server,
+        "test-runner",
+        rpc_deps_json("test-runner", "test-runner", &[], &[], "1.0.0"),
+    )
+    .await;
+    create_aur_git_repo(env.aur_root.path(), "test-runner", "1.0.0", &[]);
+}
+
+/// Add `tested-pkg` with `flags`, and return its row.
+async fn add_tested_pkg(env: &TestEnv, flags: &[&str]) -> packages::Model {
+    package_add(
+        &services(env),
+        None,
+        Some(flags.iter().map(ToString::to_string).collect()),
+        SourceData::Aur {
+            name: "tested-pkg".to_string(),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    find_package(env, "tested-pkg").await.unwrap()
+}
+
+/// The states of package `pkg_id`'s builds.
+async fn build_states(env: &TestEnv, pkg_id: i32) -> Vec<BuildState> {
+    builds::Entity::find()
+        .filter(builds::Column::PkgId.eq(pkg_id))
+        .all(&env.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|build| build.status)
+        .collect()
+}
+
+async fn find_package(env: &TestEnv, name: &str) -> Option<packages::Model> {
+    Packages::find()
+        .filter(packages::Column::Name.eq(name))
+        .one(&env.db)
+        .await
+        .unwrap()
+}
+
 // -----------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------
@@ -658,6 +725,124 @@ async fn scenario_d_make_dep_only() {
         dep.dependee_id, dep_pkg.id,
         "build-tool should depend on make-env-pkg"
     );
+}
+
+/// A package whose `check()` needs an AUR package waits for it, since its
+/// build installs `checkdepends` from the repository.
+#[tokio::test]
+async fn an_aur_check_dependency_is_waited_for() {
+    let env = setup_env().await;
+    serve_tested_pkg(&env).await;
+
+    let result = add_pkg_via_rpc(&env, "tested-pkg").await;
+    assert_eq!(result.unwrap(), "tested-pkg");
+
+    let runner = find_package(&env, "test-runner")
+        .await
+        .expect("test-runner should be added");
+    let tested = find_package(&env, "tested-pkg").await.unwrap();
+    Dependencies::find()
+        .filter(dependencies::Column::DependentId.eq(tested.id))
+        .filter(dependencies::Column::DependeeId.eq(runner.id))
+        .one(&env.db)
+        .await
+        .unwrap()
+        .expect("tested-pkg should depend on test-runner");
+    assert_eq!(
+        build_states(&env, tested.id).await,
+        [BuildState::WaitingForDeps]
+    );
+}
+
+/// A build with `--nocheck` or `--nodeps` installs no `checkdepends`, so it
+/// needs none built.
+#[tokio::test]
+async fn skipping_checks_needs_no_check_dependency() {
+    for flag in ["--nocheck", "--nodeps"] {
+        let env = setup_env().await;
+        serve_tested_pkg(&env).await;
+
+        add_tested_pkg(&env, &[flag]).await;
+
+        assert!(find_package(&env, "test-runner").await.is_none(), "{flag}");
+        assert_eq!(
+            Dependencies::find().count(&env.db).await.unwrap(),
+            0,
+            "{flag}"
+        );
+    }
+}
+
+/// Turning `--nocheck` on drops the edge to a check dependency, so the build
+/// that waited on it can start.
+#[tokio::test]
+async fn setting_nocheck_drops_the_check_dependency() {
+    let env = setup_env().await;
+    serve_tested_pkg(&env).await;
+    let tested = add_tested_pkg(&env, &[]).await;
+    assert_eq!(Dependencies::find().count(&env.db).await.unwrap(), 1);
+
+    let mut proposed = tested.clone();
+    proposed.build_flags = BuildFlags::new(["--nocheck"]);
+    edit_package(&services(&env), &tested, &proposed)
+        .await
+        .unwrap();
+
+    assert_eq!(Dependencies::find().count(&env.db).await.unwrap(), 0);
+    assert_eq!(build_states(&env, tested.id).await, [BuildState::Enqueued]);
+}
+
+/// Turning `--nocheck` off adds the edge to a check dependency and builds it.
+#[tokio::test]
+async fn clearing_nocheck_builds_the_check_dependency() {
+    let env = setup_env().await;
+    serve_tested_pkg(&env).await;
+    let tested = add_tested_pkg(&env, &["--nocheck"]).await;
+
+    let mut proposed = tested.clone();
+    proposed.build_flags = BuildFlags::default();
+    edit_package(&services(&env), &tested, &proposed)
+        .await
+        .unwrap();
+
+    let runner = find_package(&env, "test-runner")
+        .await
+        .expect("test-runner should be added");
+    assert_eq!(Dependencies::find().count(&env.db).await.unwrap(), 1);
+    assert_eq!(build_states(&env, runner.id).await, [BuildState::Enqueued]);
+    assert_eq!(
+        build_states(&env, tested.id).await,
+        [BuildState::WaitingForDeps]
+    );
+}
+
+/// A flag that leaves `check()` as it was changes no dependency, so the edit
+/// needs neither the source nor the AUR.
+#[tokio::test]
+async fn an_unrelated_flag_edit_resolves_nothing() {
+    let env = setup_env().await;
+    serve_tested_pkg(&env).await;
+    let tested = add_tested_pkg(&env, &[]).await;
+    env.server.reset().await;
+    let unreachable = Services {
+        store: Arc::new(SnapshotStore::with_checkout_root_and_aur_base(
+            env.checkout_dir.path().join("unreachable"),
+            env.aur_root
+                .path()
+                .join("unreachable")
+                .to_string_lossy()
+                .to_string(),
+        )),
+        ..services(&env)
+    };
+
+    let mut proposed = tested.clone();
+    proposed.build_flags = BuildFlags::new(["--skippgpcheck"]);
+    edit_package(&unreachable, &tested, &proposed)
+        .await
+        .unwrap();
+
+    assert_eq!(Dependencies::find().count(&env.db).await.unwrap(), 1);
 }
 
 #[tokio::test]

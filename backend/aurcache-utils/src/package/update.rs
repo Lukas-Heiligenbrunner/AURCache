@@ -7,6 +7,7 @@ use crate::vcs_check::{SourcesMoved, resolve_vcs_commits, vcs_sources_moved};
 use anyhow::{Context, anyhow, bail};
 use async_recursion::async_recursion;
 use aurcache_activitylog::events::{Event, QueueCause, RefreshTarget};
+use aurcache_common::build_deps::Install;
 use aurcache_common::build_state::BuildState;
 use aurcache_common::build_state::BuildTrigger;
 use aurcache_db::helpers::build_enqueue::{
@@ -247,7 +248,7 @@ pub async fn package_update(
 /// Recompute and persist a package's dependency graph from its current
 /// (possibly patched) source, without checking versions or enqueuing builds.
 ///
-/// A patch edit can change `depends`/`makedepends` without necessarily
+/// A patch edit can change the declared dependencies without necessarily
 /// bumping `pkgver`/`pkgrel`, so the dependency graph needs to be kept in
 /// sync independently of the regular version-triggered update flow. Existing
 /// queued builds are reconciled with the new edges; no new parent builds are created.
@@ -500,8 +501,10 @@ pub async fn edit_package(
     original: &packages::Model,
     proposed: &packages::Model,
 ) -> anyhow::Result<()> {
-    let graph_changed =
-        original.patch != proposed.patch || original.platforms != proposed.platforms;
+    let graph_changed = original.patch != proposed.patch
+        || original.platforms != proposed.platforms
+        || Install::of(original.build_flags.as_slice()).checks()
+            != Install::of(proposed.build_flags.as_slice()).checks();
     let former = direct_dependees(&services.db, original.id).await?;
     let graph = if graph_changed {
         let SourceFacts { deps, .. } = pkg_deps(
@@ -571,7 +574,7 @@ async fn resolve_dependency_edges(
     pkg_model: &packages::Model,
     deps: &PkgDeps,
 ) -> anyhow::Result<HashMap<String, Vec<crate::constraint::Constraint>>> {
-    let declared = crate::constraint::DependencySet::of(deps)?;
+    let declared = crate::constraint::DependencySet::of(deps, &pkg_model.build_flags)?;
     // One package, one resolution, so the snapshot lives no longer than this
     // call.
     let tracked =

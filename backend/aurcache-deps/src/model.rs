@@ -59,6 +59,9 @@ pub struct PkgDeps {
     pub depends: Vec<String>,
     /// Build-time dependencies.
     pub make_depends: Vec<String>,
+    /// Dependencies of `check()`, which a build installs unless its flags
+    /// skip them.
+    pub check_depends: Vec<String>,
     /// All sub-package names provided by the pkgbase.
     pub pkgnames: Vec<String>,
     /// Virtual packages provided by this pkgbase.

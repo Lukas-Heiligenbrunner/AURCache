@@ -41,6 +41,11 @@ pub fn deps_from_srcinfo(
             .iter()
             .map(ToString::to_string)
             .collect(),
+        check_depends: pkg
+            .check_dependencies
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         name: pkg.name.to_string(),
         provides: pkg.provides.iter().map(ToString::to_string).collect(),
     })
@@ -65,6 +70,7 @@ pub(crate) fn deps_from_packages(packages: &[Package]) -> PkgDeps {
     pkg_deps(packages, |pkg| PackageLists {
         depends: pkg.depends.clone().unwrap_or_default(),
         make_depends: pkg.make_depends.clone().unwrap_or_default(),
+        check_depends: pkg.check_depends.clone().unwrap_or_default(),
         name: pkg.name.clone(),
         provides: pkg.provides.clone().unwrap_or_default(),
     })
@@ -74,6 +80,7 @@ pub(crate) fn deps_from_packages(packages: &[Package]) -> PkgDeps {
 struct PackageLists {
     depends: Vec<String>,
     make_depends: Vec<String>,
+    check_depends: Vec<String>,
     name: String,
     provides: Vec<String>,
 }
@@ -85,6 +92,9 @@ fn pkg_deps<P>(packages: &[P], lists: impl Fn(&P) -> PackageLists) -> PkgDeps {
         depends: collect_unique_strings(lists.iter().flat_map(|l| l.depends.iter().cloned())),
         make_depends: collect_unique_strings(
             lists.iter().flat_map(|l| l.make_depends.iter().cloned()),
+        ),
+        check_depends: collect_unique_strings(
+            lists.iter().flat_map(|l| l.check_depends.iter().cloned()),
         ),
         pkgnames: collect_unique_strings(lists.iter().map(|l| l.name.clone())),
         provides: collect_unique_strings(lists.iter().flat_map(|l| l.provides.iter().cloned())),
@@ -148,7 +158,7 @@ mod tests {
             "Depends": ["common-lib"],
             "MakeDepends": ["build-tool"],
             "OptDepends": null,
-            "CheckDepends": null,
+            "CheckDepends": ["test-runner"],
             "Conflicts": null,
             "Provides": null,
             "Replaces": null,
@@ -162,6 +172,7 @@ mod tests {
 
         assert_eq!(deps.depends, vec!["common-lib".to_string()]);
         assert_eq!(deps.make_depends, vec!["build-tool".to_string()]);
+        assert_eq!(deps.check_depends, vec!["test-runner".to_string()]);
     }
 }
 
@@ -185,6 +196,7 @@ pkgbase = demo
 \tdepends_x86_64 = intel-only
 \tdepends_aarch64 = arm-only
 \tmakedepends = build-tool
+\tcheckdepends = test-runner
 
 pkgname = demo
 ";
@@ -217,6 +229,12 @@ pkgname = demo
             "aarch64 must not require an x86_64-only dependency: {:?}",
             arm.depends
         );
+    }
+
+    #[test]
+    fn checkdepends_are_collected() {
+        let deps = deps_from_srcinfo(&srcinfo(), &[SystemArchitecture::X86_64]);
+        assert_eq!(deps.check_depends, vec!["test-runner".to_string()]);
     }
 
     /// The graph is stored once per package, so building for both platforms

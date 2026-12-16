@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 use alpm_types::{Version, VersionRequirement};
-use aurcache_db::lists::Platforms;
+use aurcache_common::build_deps::{Checks, Install};
+use aurcache_db::lists::{BuildFlags, Platforms};
 
 pub use aurcache_deps::{parse_dep, satisfies_constraint};
 
@@ -242,10 +243,19 @@ pub struct DependencySet {
 }
 
 impl DependencySet {
-    /// Runtime and build-time dependencies together: AURCache needs both
-    /// present before it can build anything.
-    pub fn of(deps: &aurcache_deps::PkgDeps) -> anyhow::Result<Self> {
-        Self::parse(deps.depends.iter().chain(deps.make_depends.iter()))
+    /// Runtime and build-time dependencies, and `check()`'s when a build with
+    /// `build_flags` installs them.
+    pub fn of(deps: &aurcache_deps::PkgDeps, build_flags: &BuildFlags) -> anyhow::Result<Self> {
+        let check_depends = match Install::of(build_flags.as_slice()).checks() {
+            Checks::Run => deps.check_depends.as_slice(),
+            Checks::Skipped => &[],
+        };
+        Self::parse(
+            deps.depends
+                .iter()
+                .chain(&deps.make_depends)
+                .chain(check_depends),
+        )
     }
 
     /// Parse and merge raw `name>=version` strings.

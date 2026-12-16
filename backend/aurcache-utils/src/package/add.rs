@@ -164,7 +164,7 @@ async fn resolve_srcinfo_to_spec(
     store: &SnapshotStore,
     source_data: &SourceData,
     patched_files: Option<BTreeMap<String, String>>,
-    platforms: &Platforms,
+    context: &AddContext,
 ) -> anyhow::Result<PackageInsertSpec> {
     let patch = match patched_files {
         Some(files) => build_patch_from_files(store, source_data, files).await?,
@@ -175,13 +175,13 @@ async fn resolve_srcinfo_to_spec(
     // source, so a patch supplied to fix an otherwise-unparseable PKGBUILD
     // (e.g. ogdf) is taken into account right away.
     let SourceFacts { sourceinfo, deps } =
-        pkg_deps(store, source_data, patch.as_deref(), platforms).await?;
+        pkg_deps(store, source_data, patch.as_deref(), &context.platforms).await?;
     let pkgbase = sourceinfo.base.name.to_string();
 
     Ok(PackageInsertSpec {
         pkgbase,
         version: sourceinfo.base.version.to_string(),
-        deps: crate::constraint::DependencySet::of(&deps)?,
+        deps: crate::constraint::DependencySet::of(&deps, &context.build_flags)?,
         pkgnames: deps.pkgnames,
         provides: deps.provides,
         patch,
@@ -353,13 +353,8 @@ pub(crate) async fn add_resolved_source(
     source_data: SourceData,
     patched_files: Option<BTreeMap<String, String>>,
 ) -> anyhow::Result<AddedSource> {
-    let package_spec = resolve_srcinfo_to_spec(
-        &services.store,
-        &source_data,
-        patched_files,
-        &context.platforms,
-    )
-    .await?;
+    let package_spec =
+        resolve_srcinfo_to_spec(&services.store, &source_data, patched_files, context).await?;
     finalize_package_add(services, context, package_spec).await
 }
 
@@ -387,8 +382,7 @@ async fn plan_dependency_recursive(
     let source_data = SourceData::Aur {
         name: pkgbase.to_string(),
     };
-    let package_spec =
-        resolve_srcinfo_to_spec(store, &source_data, None, &context.platforms).await?;
+    let package_spec = resolve_srcinfo_to_spec(store, &source_data, None, context).await?;
     plan_package_with_deps(plan_context, package_spec, visited, plan).await
 }
 
