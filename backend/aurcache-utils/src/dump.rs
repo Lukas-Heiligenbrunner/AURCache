@@ -16,11 +16,14 @@ use aurcache_common::api::dump::{
 use aurcache_common::api::worker::ApprovalStatus;
 use aurcache_db::api_tokens;
 use aurcache_db::helpers::time::now_secs;
+use aurcache_db::helpers::txn::begin_snapshot;
 use aurcache_db::prelude::{ApiTokens, Packages, Settings, WorkerSettings, Workers};
 use aurcache_db::{packages, settings, workers};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+};
 use std::path::{Path, PathBuf};
 
 use crate::ssh::SshFiles;
@@ -59,11 +62,15 @@ pub async fn build_dump(
     aurcache_version: &str,
     secrets: Option<&SecretSources>,
 ) -> anyhow::Result<Dump> {
+    // Every read uses one snapshot. Otherwise, a restore or an edit that
+    // commits between two reads can pair the old source of a package with its
+    // new settings.
+    let txn = begin_snapshot(db).await?;
     // Ordered by name so two dumps of the same instance are byte-identical and
     // a dump kept in git shows only real changes.
     let package_rows = Packages::find()
         .order_by_asc(packages::Column::Name)
-        .all(db)
+        .all(&txn)
         .await?;
 
     let mut packages = DumpPackages::new();
@@ -89,12 +96,13 @@ pub async fn build_dump(
         );
     }
 
-    let settings = build_settings(db, &pkgbase_of_id).await?;
+    let settings = build_settings(&txn, &pkgbase_of_id).await?;
     let secrets = match secrets {
-        Some(sources) => Some(build_secrets(db, sources).await?),
+        Some(sources) => Some(build_secrets(&txn, sources).await?),
         None => None,
     };
-    let workers = build_workers(db, secrets.is_some()).await?;
+    let workers = build_workers(&txn, secrets.is_some()).await?;
+    txn.commit().await?;
 
     Ok(Dump {
         manifest: DumpManifest {
@@ -124,7 +132,7 @@ pub async fn build_dump(
 /// The SSH files are carried only when they are the server's own: an
 /// operator who supplies one keeps it, and a restore never writes it.
 async fn build_secrets(
-    db: &DatabaseConnection,
+    db: &DatabaseTransaction,
     sources: &SecretSources,
 ) -> anyhow::Result<DumpSecrets> {
     let key_path = aurcache_signing::KeyConfig::from_env(&sources.ca_dir)
@@ -174,7 +182,7 @@ async fn read_file(path: Option<&Path>) -> anyhow::Result<Option<Vec<u8>>> {
 /// A per-package setting whose package is gone is dropped: it names a package
 /// the dump does not carry, so a restore would have nowhere to put it.
 async fn build_settings(
-    db: &DatabaseConnection,
+    db: &DatabaseTransaction,
     pkgbase_of_id: &BTreeMap<i32, String>,
 ) -> anyhow::Result<DumpSettings> {
     let mut dumped = DumpSettings::default();
@@ -210,7 +218,7 @@ async fn build_settings(
 /// Only approved ones: a pending enrolment is a decision nobody has made yet,
 /// and restoring it would carry an unanswered question into the new instance.
 async fn build_workers(
-    db: &DatabaseConnection,
+    db: &DatabaseTransaction,
     with_certificates: bool,
 ) -> anyhow::Result<Vec<DumpWorker>> {
     let rows = Workers::find()
