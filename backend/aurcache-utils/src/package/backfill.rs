@@ -180,7 +180,12 @@ pub async fn backfill_dependencies(services: &Services) -> anyhow::Result<Backfi
         .await?;
 
     let (mut completed, mut failed) = (0, 0);
-    for package in packages {
+    for listed in packages {
+        // Read the row again: an edit during the backfill would otherwise
+        // make the resync refuse a row that this backfill read minutes ago.
+        let Some(package) = Packages::find_by_id(listed.id).one(db).await? else {
+            continue;
+        };
         let outcome = match resync_graph(services, &package).await {
             Ok(()) => {
                 completed += 1;

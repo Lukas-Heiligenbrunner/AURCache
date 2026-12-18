@@ -1,10 +1,12 @@
 use crate::package::add::insert_dependency;
 use crate::package::edges::{Declaration, resolve_edges};
 use crate::package::error::PackageError;
-use crate::package::source_facts::{SourceFacts, pkg_deps, record_source_names};
+use crate::package::source_facts::{
+    SourceFacts, configuration_changed, lock_unchanged, pkg_deps, record_source_names,
+};
 use crate::services::Services;
 use crate::vcs_check::{SourcesMoved, resolve_vcs_commits, vcs_sources_moved};
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow};
 use async_recursion::async_recursion;
 use aurcache_activitylog::events::{Event, QueueCause, RefreshTarget};
 use aurcache_common::build_deps::Install;
@@ -132,7 +134,25 @@ pub async fn package_update_all_outdated(services: &Services) -> anyhow::Result<
     // stopping the pass there would skip every package after it, every round,
     // while the offender stayed out of date. Each package is handled on its
     // own and moves on.
-    for pkg in pkg_models {
+    for listed in pkg_models {
+        // Read the row again: an edit during the pass would otherwise make
+        // the update refuse a row that this pass read minutes ago. A build
+        // published during the pass clears the flag, and the row is skipped.
+        let fresh = Packages::find_by_id(listed.id)
+            .filter(packages::Column::OutOfDate.eq(true))
+            .one(db)
+            .await;
+        let pkg = match fresh {
+            Ok(Some(pkg)) => pkg,
+            Ok(None) => continue,
+            Err(e) => {
+                activity_log.emit(Event::UpdateSkipped {
+                    pkg: listed.name.into(),
+                    error: e.to_string(),
+                });
+                continue;
+            }
+        };
         if !auto_updates(pkg.status) {
             info!(
                 "Package auto update was not triggered for package {} because of prev. build status: {}",
@@ -281,7 +301,7 @@ pub(crate) async fn resync_graph(
         &pkg_model.platforms,
     )
     .await?;
-    record_source_names(&services.db, pkg_model.id, &pkg_model.name, &deps).await?;
+    record_source_names(&services.db, pkg_model, &deps).await?;
     sync_dependency_graph(services, pkg_model, &deps).await?;
     Ok(())
 }
@@ -330,7 +350,7 @@ async fn package_update_inner(
         .context("Failed to read the PKGBUILD")?;
     let upstream_version = sourceinfo.base.version.to_string();
     // First, so that a source whose names are refused changes nothing else.
-    record_source_names(&services.db, pkg_model.id, &pkg_model.name, &deps).await?;
+    record_source_names(&services.db, &pkg_model, &deps).await?;
 
     let former = direct_dependees(&services.db, pkg_model.id).await?;
     let graph = sync_dependency_graph(services, &pkg_model, &deps).await?;
@@ -438,6 +458,9 @@ struct DepInfo {
 ///
 /// Reconcile pending builds with the new edges in the same transaction.
 /// Returns the dependencies, keyed by dependee pkgbase.
+///
+/// `deps` must come from a parse of `pkg_model`. Return an error if
+/// [`lock_unchanged`] refuses `pkg_model`.
 async fn sync_dependency_graph(
     services: &Services,
     pkg_model: &packages::Model,
@@ -445,6 +468,9 @@ async fn sync_dependency_graph(
 ) -> anyhow::Result<HashMap<String, DepInfo>> {
     let graph = prepare_graph(services, pkg_model, deps).await?;
     let txn = aurcache_db::helpers::txn::begin_write(&services.db).await?;
+    // Lock the package first, as an edit and a delete do. A demotion can then
+    // deadlock with a claim, which locks the build first, but both retry.
+    lock_unchanged(&txn, pkg_model).await?;
     sync_dependency_rows(&txn, pkg_model.id, &graph).await?;
     let unblocked = crate::worker_complete::resync_pending_builds(&txn, pkg_model.id).await?;
     txn.commit().await?;
@@ -519,16 +545,10 @@ pub async fn edit_package(
         None
     };
     let txn = aurcache_db::helpers::txn::begin_write(&services.db).await?;
-    let current = Packages::find_by_id(original.id)
-        .lock_exclusive()
-        .one(&txn)
-        .await?
-        .ok_or_else(|| anyhow!("package was removed during the edit"))?;
-    if current.patch != original.patch
-        || current.platforms != original.platforms
-        || current.build_flags != original.build_flags
-    {
-        bail!("package configuration changed during the edit; reload and retry");
+    let current = lock_unchanged(&txn, original).await?;
+    // This writes all the flags, so it must not overwrite another edit of them.
+    if current.build_flags != original.build_flags {
+        return Err(configuration_changed(&original.name));
     }
     packages::ActiveModel {
         id: Set(original.id),
@@ -790,6 +810,12 @@ async fn update_dependency(
     visited: &mut HashSet<i32>,
     needed_by: &str,
 ) -> anyhow::Result<()> {
+    // Read the row again: the updates of its siblings can take minutes, and an
+    // edit in that time would otherwise make this update refuse.
+    let dep = Packages::find_by_id(dep.id)
+        .one(&services.db)
+        .await?
+        .ok_or_else(|| anyhow!("dependency {} no longer exists", dep.name))?;
     let results = package_update_inner(services, dep.clone(), Rebuild::Always, trigger, visited)
         .await?
         .builds();
@@ -2740,5 +2766,312 @@ mod tests {
             build_states(db, "lib", Platform::X86_64).await,
             [BuildState::Successful]
         );
+    }
+
+    /// The setup reads `git-parent` while its source declares `mydep`. Then a
+    /// restore replaces that source with a source that declares nothing, and
+    /// syncs the graph from the new source.
+    struct ReplacedSource {
+        db: DatabaseConnection,
+        services: Services,
+        /// The row that the setup read before the restore.
+        stale: packages::Model,
+        _server: MockServer,
+        _repos: tempfile::TempDir,
+        _old_source: tempfile::TempDir,
+        _new_source: tempfile::TempDir,
+        _checkouts: tempfile::TempDir,
+    }
+
+    async fn replaced_source() -> ReplacedSource {
+        let server = MockServer::start().await;
+        let TestClient { client, _repos } =
+            client_with_empty_official_repos(format!("{}/rpc/v5", server.uri())).await;
+        let db = aurcache_db::testing::memory_db().await;
+        let old_source = tempdir().unwrap();
+        commit_pkgbuild(
+            &Repository::init(old_source.path()).unwrap(),
+            "initial",
+            "1.0.0",
+            &["mydep"],
+        );
+        let new_source = tempdir().unwrap();
+        commit_pkgbuild(
+            &Repository::init(new_source.path()).unwrap(),
+            "initial",
+            "1.0.0",
+            &[],
+        );
+        let TwoProviders { parent, .. } = two_providers_of_one_name(&db, old_source.path()).await;
+        let checkouts = tempdir().unwrap();
+        let services = services(
+            &db,
+            SnapshotStore::with_checkout_root(checkouts.path().to_path_buf()),
+            client,
+        );
+
+        // An `Overwrite` restore writes the new source, then syncs its graph.
+        let mut restored = parent.clone().into_active_model();
+        restored.source_data = Set(packages::SourceData::Git {
+            spec: packages::GitSourceSpec {
+                url: new_source.path().to_string_lossy().to_string(),
+                r#ref: "main".to_string(),
+                subfolder: String::new(),
+            },
+        });
+        let restored = restored.update(&db).await.unwrap();
+        super::package_resync_dependencies(&services, &restored)
+            .await
+            .unwrap();
+
+        ReplacedSource {
+            db,
+            services,
+            stale: parent,
+            _server: server,
+            _repos,
+            _old_source: old_source,
+            _new_source: new_source,
+            _checkouts: checkouts,
+        }
+    }
+
+    /// An update of the stale row commits nothing from the old source. It
+    /// adds no edge to `mydep` and queues no build.
+    #[tokio::test]
+    async fn an_update_of_a_replaced_source_commits_nothing() {
+        let ReplacedSource {
+            db,
+            services,
+            stale,
+            ..
+        } = &replaced_source().await;
+
+        let error = package_update(services, stale.clone(), Rebuild::Always, BuildTrigger::User)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("changed during this operation"),
+            "{error:#}"
+        );
+        assert_eq!(Dependencies::find().count(db).await.unwrap(), 0);
+        assert_eq!(build_states(db, "git-parent", Platform::X86_64).await, []);
+    }
+
+    /// An edit of the stale row also parses the old source. It commits
+    /// nothing.
+    #[tokio::test]
+    async fn an_edit_of_a_replaced_source_commits_nothing() {
+        let ReplacedSource {
+            db,
+            services,
+            stale,
+            ..
+        } = &replaced_source().await;
+        let mut proposed = stale.clone();
+        proposed.platforms = "x86_64;aarch64".parse().unwrap();
+
+        let error = super::edit_package(services, stale, &proposed)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("changed during this operation"),
+            "{error:#}"
+        );
+        let current = Packages::find_by_id(stale.id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.platforms, stale.platforms);
+        assert_eq!(Dependencies::find().count(db).await.unwrap(), 0);
+    }
+
+    /// The dependencies that a parse of the stale row declares.
+    async fn stale_deps(services: &Services, stale: &packages::Model) -> aurcache_deps::PkgDeps {
+        crate::package::source_facts::pkg_deps(
+            &services.store,
+            &stale.source_data,
+            stale.patch.as_deref(),
+            &stale.platforms,
+        )
+        .await
+        .unwrap()
+        .deps
+    }
+
+    /// A graph sync from a parse of the stale row adds no edge. The test
+    /// calls the sync directly, so the name record cannot refuse first.
+    #[tokio::test]
+    async fn a_graph_sync_of_a_replaced_source_adds_no_edge() {
+        let ReplacedSource {
+            db,
+            services,
+            stale,
+            ..
+        } = &replaced_source().await;
+        let deps = stale_deps(services, stale).await;
+
+        let error = super::sync_dependency_graph(services, stale, &deps)
+            .await
+            .err()
+            .expect("the graph sync must refuse the stale row");
+
+        assert!(
+            error.to_string().contains("changed during this operation"),
+            "{error:#}"
+        );
+        assert_eq!(Dependencies::find().count(db).await.unwrap(), 0);
+    }
+
+    /// A name record from a parse of the stale row writes nothing.
+    #[tokio::test]
+    async fn a_name_record_of_a_replaced_source_writes_nothing() {
+        let ReplacedSource {
+            db,
+            services,
+            stale,
+            ..
+        } = &replaced_source().await;
+        let deps = stale_deps(services, stale).await;
+        let row = || async {
+            Packages::find_by_id(stale.id)
+                .one(db)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        // A stale write would replace the sentinel. `lock_unchanged` does not
+        // compare `provides`, so the sentinel does not cause the refusal.
+        let mut sentinel = row().await.into_active_model();
+        sentinel.provides = Set(Some(JsonList::new(["sentinel"])));
+        let before = sentinel.update(db).await.unwrap();
+
+        let error = crate::package::source_facts::record_source_names(db, stale, &deps)
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("changed during this operation"),
+            "{error:#}"
+        );
+        assert_eq!(row().await, before);
+    }
+
+    /// The setup reads `git-parent` while its source declares `mydep`, which
+    /// no edge records yet.
+    struct DeclaresMydep {
+        db: DatabaseConnection,
+        services: Services,
+        /// The row that the setup read.
+        stale: packages::Model,
+        /// The package that the edge to `mydep` points to.
+        by_name: packages::Model,
+        _server: MockServer,
+        _repos: tempfile::TempDir,
+        _source: tempfile::TempDir,
+        _checkouts: tempfile::TempDir,
+    }
+
+    async fn declares_mydep() -> DeclaresMydep {
+        let server = MockServer::start().await;
+        let TestClient { client, _repos } =
+            client_with_empty_official_repos(format!("{}/rpc/v5", server.uri())).await;
+        let db = aurcache_db::testing::memory_db().await;
+        let source = tempdir().unwrap();
+        commit_pkgbuild(
+            &Repository::init(source.path()).unwrap(),
+            "initial",
+            "1.0.0",
+            &["mydep"],
+        );
+        let TwoProviders {
+            parent, by_name, ..
+        } = two_providers_of_one_name(&db, source.path()).await;
+        let checkouts = tempdir().unwrap();
+        let services = services(
+            &db,
+            SnapshotStore::with_checkout_root(checkouts.path().to_path_buf()),
+            client,
+        );
+        DeclaresMydep {
+            db,
+            services,
+            stale: parent,
+            by_name,
+            _server: server,
+            _repos,
+            _source: source,
+            _checkouts: checkouts,
+        }
+    }
+
+    /// `--noprepare` changes no parse, so a resync of the row read before an
+    /// edit added it still records the edge. An edit of that row refuses,
+    /// because an edit writes all the flags.
+    #[tokio::test]
+    async fn a_flag_that_keeps_the_checks_refuses_only_an_edit() {
+        let DeclaresMydep {
+            db,
+            services,
+            stale,
+            by_name,
+            ..
+        } = &declares_mydep().await;
+        let mut edited = stale.clone().into_active_model();
+        edited.build_flags = Set(aurcache_db::lists::BuildFlags::new(["--noprepare"]));
+        edited.update(db).await.unwrap();
+
+        super::package_resync_dependencies(services, stale)
+            .await
+            .unwrap();
+        let dependees: Vec<i32> = Dependencies::find()
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|edge| edge.dependee_id)
+            .collect();
+        assert_eq!(dependees, [by_name.id]);
+
+        let mut proposed = stale.clone();
+        proposed.platforms = "x86_64;aarch64".parse().unwrap();
+        let error = super::edit_package(services, stale, &proposed)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("changed during this operation"),
+            "{error:#}"
+        );
+    }
+
+    /// The platforms decide which architecture-specific dependencies a parse
+    /// reads. A graph sync from a parse of the row read before an edit of the
+    /// platforms adds no edge.
+    #[tokio::test]
+    async fn a_graph_sync_after_an_edit_of_the_platforms_adds_no_edge() {
+        let DeclaresMydep {
+            db,
+            services,
+            stale,
+            ..
+        } = &declares_mydep().await;
+        let deps = stale_deps(services, stale).await;
+        let mut edited = stale.clone().into_active_model();
+        edited.platforms = Set("x86_64;aarch64".parse().unwrap());
+        edited.update(db).await.unwrap();
+
+        let error = super::sync_dependency_graph(services, stale, &deps)
+            .await
+            .err()
+            .expect("the graph sync must refuse the stale row");
+
+        assert!(
+            error.to_string().contains("changed during this operation"),
+            "{error:#}"
+        );
+        assert_eq!(Dependencies::find().count(db).await.unwrap(), 0);
     }
 }
