@@ -48,24 +48,24 @@ const CACHE_CAPACITY: usize = 1000;
 #[derive(Clone)]
 struct SourceSnapshot {
     archive_bytes: Vec<u8>,
-    /// `None` when this snapshot's `.SRCINFO`/`PKGBUILD` could not be parsed
-    /// (e.g. a malformed PKGBUILD upstream, such as `ogdf`). Browsing and
-    /// editing raw source files must keep working in that case so a patch
-    /// can be authored to fix the parse failure before the source is ever
-    /// added as a package; only dependency/version resolution actually
-    /// requires a successfully parsed `.SRCINFO`.
-    sourceinfo: Option<SourceInfoV1>,
+    /// The parsed `.SRCINFO`, or the error chain from parsing the `PKGBUILD`
+    /// when neither parsed. Browsing and editing raw source files must keep
+    /// working in that case so a patch can be authored to fix the parse
+    /// failure before the source is ever added as a package; only
+    /// dependency/version resolution actually requires a successfully parsed
+    /// `.SRCINFO`.
+    sourceinfo: Result<SourceInfoV1, String>,
     /// Best-effort pkgbase, used to name the archive's top-level directory
-    /// and as the file-listing root even when `sourceinfo` is `None`.
+    /// and as the file-listing root even when `sourceinfo` is an error.
     pkgbase: String,
 }
 
 impl SourceSnapshot {
     /// The parsed `.SRCINFO`, or why there is none.
     fn parsed(&self) -> anyhow::Result<SourceInfoV1> {
-        self.sourceinfo
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("Source's .SRCINFO/PKGBUILD could not be parsed"))
+        self.sourceinfo.clone().map_err(|reason| {
+            anyhow::anyhow!("Source's .SRCINFO/PKGBUILD could not be parsed: {reason}")
+        })
     }
 
     /// The `PKGBUILD`'s text.
@@ -417,6 +417,7 @@ impl SnapshotStore {
             .active
             .sourceinfo
             .as_ref()
+            .ok()
             .map(from_sourceinfo)
             .unwrap_or_default();
 
@@ -809,7 +810,7 @@ struct CheckedOutSource {
 /// would never write, which failed every package depending on it. So the
 /// PKGBUILD is parsed instead, as it is for a source that ships no `.SRCINFO`.
 ///
-/// If that fails too, `sourceinfo` is `None` rather than the whole fetch
+/// If that fails too, `sourceinfo` holds the reason rather than the whole fetch
 /// failing, so the raw source can still be browsed/edited (and a patch
 /// authored to fix the parse failure) before it's ever successfully added as
 /// a package. A best-effort `pkgbase` is derived from the repo URL/subfolder
@@ -868,10 +869,10 @@ async fn checkout_and_parse(
         };
 
         let (pkgbase, sourceinfo) = match parsed {
-            Ok(sourceinfo) => (sourceinfo.base.name.to_string(), Some(sourceinfo)),
+            Ok(sourceinfo) => (sourceinfo.base.name.to_string(), Ok(sourceinfo)),
             Err(err) => {
                 tracing::warn!("{} could not be parsed: {err:#}", pkgbuild_path.display());
-                (fallback_pkgbase(&package_dir), None)
+                (fallback_pkgbase(&package_dir), Err(format!("{err:#}")))
             }
         };
 
@@ -1004,7 +1005,7 @@ fn apply_patch_to_archive(
 
     Ok(SourceSnapshot {
         archive_bytes: create_archive_from_memory(&archive)?,
-        sourceinfo: Some(sourceinfo),
+        sourceinfo: Ok(sourceinfo),
         pkgbase: raw.pkgbase.clone(),
     })
 }
@@ -1581,7 +1582,7 @@ license=('MIT')
 
         let raw = SourceSnapshot {
             archive_bytes: make_fixture_archive("foo", PKGBUILD),
-            sourceinfo: None,
+            sourceinfo: Err("not parsed".to_string()),
             pkgbase: "foo".to_string(),
         };
 
@@ -1681,6 +1682,38 @@ license=('MIT')
         let sourceinfo = store.sourceinfo(&source, None).await.unwrap();
         assert_eq!(sourceinfo.base.name.to_string(), "bar");
         assert_eq!(sourceinfo.base.version.to_string(), "1.0-1");
+    }
+
+    /// A source that fails to parse says why, not only that it failed: the
+    /// reason here is what the operator acts on, by allowing the network.
+    #[tokio::test]
+    async fn an_unparseable_pkgbuild_reports_why() {
+        if !pkgbuild_bridge_available() {
+            eprintln!("skipping: aurcache-sandbox or alpm-pkgbuild-bridge not installed");
+            return;
+        }
+
+        let aur_root = tempfile::tempdir().unwrap();
+        crate::test_git::create_repo(
+            &aur_root.path().join("net.git"),
+            &[(
+                "PKGBUILD",
+                "pkgname=net\npkgver=$(curl -s https://example.invalid/version)\npkgrel=1\n\
+                 arch=('any')\npackage() {\n  :\n}\n",
+            )],
+        );
+        let TestStore { store, _checkouts } = test_store(aur_root.path());
+        let source = SourceData::Aur {
+            name: "net".to_string(),
+        };
+
+        // The second answer comes from the cache, as a retried add's does.
+        for _ in 0..2 {
+            let error = store.sourceinfo(&source, None).await.unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("could not be parsed"), "{message}");
+            assert!(message.contains("parse_network"), "{message}");
+        }
     }
 
     /// A store, and the directory its checkouts live in, which goes when this

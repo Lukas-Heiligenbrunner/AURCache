@@ -350,9 +350,14 @@ fn explain_network_need(error: anyhow::Error, content: &str, network: bool) -> a
 /// real-world PKGBUILDs that makepkg accepts but `alpm-srcinfo` rejects.
 pub fn parse_pkgbuild(path: &Path, network: bool) -> anyhow::Result<SourceInfoV1> {
     let bridge = Bridge::from_env(network)?;
-    bridge
-        .parse(path)
-        .or_else(|error| retry_fixed(&bridge, error, &std::fs::read_to_string(path)?))
+    bridge.parse(path).or_else(|error| {
+        // A PKGBUILD that cannot be read (missing, unreadable or not
+        // UTF-8) has nothing to fix, and the parse's error stands.
+        let Ok(content) = std::fs::read_to_string(path) else {
+            return Err(error);
+        };
+        retry_fixed(&bridge, error, &content)
+    })
 }
 
 /// Parse PKGBUILD content held in memory, applying the same workarounds as
@@ -407,6 +412,22 @@ pub(crate) mod tests {
             "AURCACHE_SANDBOX and AURCACHE_PKGBUILD_BRIDGE must name installed executables in CI"
         );
         available
+    }
+
+    /// A PKGBUILD that is not there is named in the error.
+    #[test]
+    fn a_missing_pkgbuild_is_named() {
+        if !bridge_available() {
+            eprintln!("skipping: aurcache-sandbox or alpm-pkgbuild-bridge not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PKGBUILD");
+
+        let error = parse_pkgbuild(&path, false).unwrap_err();
+
+        let text = format!("{error:#}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
     }
 
     fn bridge_protecting(private: &Path) -> Bridge {
