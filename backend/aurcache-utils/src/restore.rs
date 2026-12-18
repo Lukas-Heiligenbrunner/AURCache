@@ -1075,7 +1075,7 @@ async fn fill_source_facts(
     )
     .await?;
 
-    record_source_names(db, row.id, pkgbase, &deps).await?;
+    record_source_names(db, &row, &deps).await?;
     packages::ActiveModel {
         id: Set(row.id),
         upstream_version: Set(Some(sourceinfo.base.version.to_string())),

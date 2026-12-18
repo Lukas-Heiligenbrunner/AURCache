@@ -4,12 +4,16 @@
 use crate::publish::names_of;
 use crate::snapshot::SnapshotStore;
 use alpm_srcinfo::SourceInfoV1;
-use anyhow::Context;
+use anyhow::{Context, anyhow, bail};
 use aurcache_db::lists::{JsonList, Platforms};
 use aurcache_db::packages;
 use aurcache_db::packages::SourceData;
+use aurcache_db::prelude::Packages;
 use aurcache_deps::PkgDeps;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, EntityTrait,
+    QuerySelect,
+};
 
 /// A package's parsed `.SRCINFO`, and the dependencies it declares.
 pub(crate) struct SourceFacts {
@@ -35,25 +39,54 @@ pub(crate) async fn pkg_deps(
     Ok(SourceFacts { sourceinfo, deps })
 }
 
-/// Record on package `pkg_id`'s row the names `deps` says it builds and
-/// provides: a build is published only under those, and a dependency finds the
-/// package by them. Refused, recording nothing, when another package already
-/// builds one of those names.
+/// Lock the row of `parsed` in `txn`.
 ///
-/// `pkgbase` is the row's name, not the `.SRCINFO`'s: the split names are
-/// recorded as the ones beyond it (see
-/// [`expected_pkgnames`](crate::publish::expected_pkgnames)), and a source can
-/// rename its pkgbase under a row that keeps its own.
+/// Return an error if the row no longer exists. Also return an error if the
+/// source, the patch, the platforms or the build flags differ from `parsed`.
+/// A parse reads these fields, so a parse of `parsed` is then stale.
+pub(crate) async fn lock_unchanged<C: ConnectionTrait>(
+    txn: &C,
+    parsed: &packages::Model,
+) -> anyhow::Result<()> {
+    let current = Packages::find_by_id(parsed.id)
+        .lock_exclusive()
+        .one(txn)
+        .await?
+        .ok_or_else(|| anyhow!("package {} no longer exists", parsed.name))?;
+    if current.source_data != parsed.source_data
+        || current.patch != parsed.patch
+        || current.platforms != parsed.platforms
+        || current.build_flags != parsed.build_flags
+    {
+        bail!(
+            "the configuration of package {} changed during this operation. \
+             Retry with the current configuration.",
+            parsed.name
+        );
+    }
+    Ok(())
+}
+
+/// Record on the row of `parsed` the names that `deps` says it builds and
+/// provides: a build is published only under those, and a dependency finds the
+/// package by them. Record nothing and return an error if another package
+/// already builds one of those names, or if [`lock_unchanged`] refuses `parsed`.
+///
+/// The row's name is the pkgbase, not the name in the `.SRCINFO`. The split
+/// names that this records are the names other than the row's name (see
+/// [`expected_pkgnames`](crate::publish::expected_pkgnames)). A source can
+/// rename its pkgbase, but the row keeps its own name.
 pub(crate) async fn record_source_names(
     db: &DatabaseConnection,
-    pkg_id: i32,
-    pkgbase: &str,
+    parsed: &packages::Model,
     deps: &PkgDeps,
 ) -> anyhow::Result<()> {
+    let pkgbase = parsed.name.as_str();
     let split_packages = split_packages_json(pkgbase, &deps.pkgnames);
     let txn = aurcache_db::helpers::txn::begin_write(db).await?;
+    lock_unchanged(&txn, parsed).await?;
     packages::ActiveModel {
-        id: Set(pkg_id),
+        id: Set(parsed.id),
         split_packages: Set(split_packages.clone()),
         provides: Set(provides_json(&deps.provides)),
         ..Default::default()
@@ -61,7 +94,7 @@ pub(crate) async fn record_source_names(
     .update(&txn)
     .await?;
     let names = names_of(pkgbase, split_packages.as_ref());
-    crate::publish::ensure_names_free(&txn, pkg_id, &names).await?;
+    crate::publish::ensure_names_free(&txn, parsed.id, &names).await?;
     txn.commit().await?;
     Ok(())
 }
