@@ -54,18 +54,42 @@ struct SourceSnapshot {
     /// failure before the source is ever added as a package; only
     /// dependency/version resolution actually requires a successfully parsed
     /// `.SRCINFO`.
-    sourceinfo: Result<SourceInfoV1, String>,
+    sourceinfo: Result<SourceInfoV1, ParseFailure>,
     /// Best-effort pkgbase, used to name the archive's top-level directory
     /// and as the file-listing root even when `sourceinfo` is an error.
     pkgbase: String,
 }
 
+/// Why a source's `.SRCINFO`/PKGBUILD did not parse.
+#[derive(Clone, Debug)]
+struct ParseFailure {
+    /// The error chain, for the user.
+    reason: String,
+    /// Whether the PKGBUILD was parsed with `parse_network` on: the parse may
+    /// have failed for want of the network, so it says nothing about a parse
+    /// with the other value.
+    had_network: bool,
+}
+
 impl SourceSnapshot {
     /// The parsed `.SRCINFO`, or why there is none.
     fn parsed(&self) -> anyhow::Result<SourceInfoV1> {
-        self.sourceinfo.clone().map_err(|reason| {
-            anyhow::anyhow!("Source's .SRCINFO/PKGBUILD could not be parsed: {reason}")
+        self.sourceinfo.clone().map_err(|failure| {
+            anyhow::anyhow!(
+                "Source's .SRCINFO/PKGBUILD could not be parsed: {}",
+                failure.reason
+            )
         })
+    }
+
+    /// Whether this parse still stands when PKGBUILDs are parsed with
+    /// `network`: a success always does, a failure only with the value that
+    /// it ran with.
+    fn is_valid_for(&self, network: bool) -> bool {
+        self.sourceinfo
+            .as_ref()
+            .err()
+            .is_none_or(|failure| failure.had_network == network)
     }
 
     /// The `PKGBUILD`'s text.
@@ -77,7 +101,8 @@ impl SourceSnapshot {
 /// What [`SnapshotStore::refresh`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refresh {
-    /// The source moved, or was not cached yet: the entry was rebuilt.
+    /// The source moved, was not cached yet, or failed to parse under another
+    /// `parse_network` value: the entry was rebuilt.
     Changed,
     /// The cached entry was already current.
     Current,
@@ -122,6 +147,12 @@ impl CacheEntry {
     /// otherwise `active` itself (which already *is* the pristine content).
     fn original(&self) -> &SourceSnapshot {
         self.original.as_ref().unwrap_or(&self.active)
+    }
+
+    /// Whether both parses in this entry still stand under `network`; see
+    /// [`SourceSnapshot::is_valid_for`].
+    fn is_valid_for(&self, network: bool) -> bool {
+        self.active.is_valid_for(network) && self.original().is_valid_for(network)
     }
 }
 
@@ -171,9 +202,11 @@ pub struct SnapshotStore {
     /// Parsing a PKGBUILD runs it, so it happens confined and without the
     /// network unless a deployment says otherwise; see
     /// [`crate::pkgbuild::Bridge`]. The setting is resolved per parse rather
-    /// than once, so turning it on through the API applies to the next parse
-    /// instead of the next restart. Tests construct a store without a database
-    /// and get the default.
+    /// than once, so changing it through the API applies to the next parse
+    /// instead of the next restart. A cached failure records the value that it
+    /// ran with and is parsed again once the setting differs; a cached
+    /// success is served without reading the setting at all. Tests construct
+    /// a store without a database and get the default.
     db: Option<DatabaseConnection>,
     /// The key and host keys for cloning a source over SSH.
     ssh: Arc<SshAccess>,
@@ -599,14 +632,14 @@ impl SnapshotStore {
             let mut cache = self.cache.lock().await;
             cache.get(&cache_key).cloned()
         };
-        let previous_commit = previous.as_ref().map(|entry| entry.commit);
-
         // Read once (see the fetch path): both consumers below want the same
         // answer, and each call is a DB round trip.
         let network = self.parse_network().await?;
         let CheckedOutSource { commit, raw } = self.checkout(source_data, network).await?;
 
-        let changed = previous_commit != Some(commit);
+        let changed = previous
+            .as_ref()
+            .is_none_or(|entry| entry.commit != commit || !entry.is_valid_for(network));
         if changed {
             // Re-apply whichever patch (if any) was previously active for
             // this source, so a `refresh` doesn't silently drop it.
@@ -636,17 +669,27 @@ impl SnapshotStore {
             _ => None,
         };
 
-        // Fast path: already cached with the exact same patch state.
+        // Fast path: already cached with the exact same patch state, and
+        // parsed. A failure needs the setting to tell whether it still stands.
         let cached = self.cache.lock().await.get(&cache_key).cloned();
+        if let Some(entry) = &cached
+            && Self::entry_matches_patch(entry, patch.as_ref())
+            && entry.active.sourceinfo.is_ok()
+        {
+            return Ok(Arc::clone(entry));
+        }
+
+        // Read once: a DB round trip per call, and every consumer below wants
+        // the same answer.
+        let network = self.parse_network().await?;
+        // A failure under another value of the setting is a miss: the source
+        // is checked out and parsed again.
+        let cached = cached.filter(|entry| entry.is_valid_for(network));
         if let Some(entry) = &cached
             && Self::entry_matches_patch(entry, patch.as_ref())
         {
             return Ok(Arc::clone(entry));
         }
-
-        // Read once: a DB round trip per call, and both consumers below want
-        // the same answer.
-        let network = self.parse_network().await?;
         // Cached under another patch: the pristine snapshot is already here,
         // and only the patch has to be applied again. Fetching is `refresh`'s
         // job; doing it here too cost a round trip to the remote and a fresh
@@ -872,7 +915,11 @@ async fn checkout_and_parse(
             Ok(sourceinfo) => (sourceinfo.base.name.to_string(), Ok(sourceinfo)),
             Err(err) => {
                 tracing::warn!("{} could not be parsed: {err:#}", pkgbuild_path.display());
-                (fallback_pkgbase(&package_dir), Err(format!("{err:#}")))
+                let failure = ParseFailure {
+                    reason: format!("{err:#}"),
+                    had_network: network,
+                };
+                (fallback_pkgbase(&package_dir), Err(failure))
             }
         };
 
@@ -1582,7 +1629,10 @@ license=('MIT')
 
         let raw = SourceSnapshot {
             archive_bytes: make_fixture_archive("foo", PKGBUILD),
-            sourceinfo: Err("not parsed".to_string()),
+            sourceinfo: Err(ParseFailure {
+                reason: "not parsed".to_string(),
+                had_network: false,
+            }),
             pkgbase: "foo".to_string(),
         };
 
@@ -1714,6 +1764,124 @@ license=('MIT')
             assert!(message.contains("could not be parsed"), "{message}");
             assert!(message.contains("parse_network"), "{message}");
         }
+    }
+
+    /// Store `parse_network` for the whole server, as the Settings page does.
+    async fn set_parse_network(db: &DatabaseConnection, value: bool) {
+        let change = crate::settings::Change {
+            setting: aurcache_common::settings::Setting::ParseNetwork,
+            pkg_id: None,
+            value: Some(value.to_string()),
+        };
+        let written = crate::settings::write(db, [change]).await.unwrap();
+        assert_eq!(written, crate::settings::Write::Written);
+    }
+
+    /// A store that reads `parse_network` from `db`.
+    fn store_with_db(aur_root: &Path, db: &DatabaseConnection) -> TestStore {
+        let TestStore { store, _checkouts } = test_store(aur_root);
+        TestStore {
+            store: store.with_db(db.clone()),
+            _checkouts,
+        }
+    }
+
+    /// The PKGBUILD of an AUR package that no parse can read: it has no
+    /// `pkgver`, and there is no `.SRCINFO`.
+    fn create_unparseable_aur_repo(aur_root: &Path, pkgbase: &str) -> PathBuf {
+        let repo_path = aur_root.join(format!("{pkgbase}.git"));
+        let pkgbuild = format!("pkgname={pkgbase}\npkgrel=1\narch=('any')\n");
+        crate::test_git::create_repo(&repo_path, &[("PKGBUILD", &pkgbuild)]);
+        repo_path
+    }
+
+    /// Commit `files` on top of the head of the repository at `path`.
+    fn commit_files(path: &Path, files: &[(&str, &str)]) {
+        let repo = Repository::open(path).unwrap();
+        let mut index = repo.index().unwrap();
+        for (name, content) in files {
+            std::fs::write(path.join(name), content).unwrap();
+            index.add_path(Path::new(name)).unwrap();
+        }
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = Signature::now("Test", "test@example.com").unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "update", &tree, &[&parent])
+            .unwrap();
+    }
+
+    /// A failed parse is served from the cache while `parse_network` keeps the
+    /// value that it ran with, and parsed again once the setting changes.
+    #[tokio::test]
+    async fn a_failed_parse_is_redone_when_parse_network_changes() {
+        let aur_root = tempfile::tempdir().unwrap();
+        let repo_path = create_unparseable_aur_repo(aur_root.path(), "bad");
+        let db = aurcache_db::testing::memory_db().await;
+        let TestStore { store, _checkouts } = store_with_db(aur_root.path(), &db);
+        let source = SourceData::Aur {
+            name: "bad".to_string(),
+        };
+        store.sourceinfo(&source, None).await.unwrap_err();
+
+        // Only a parse that runs again sees the fix.
+        commit_files(
+            &repo_path,
+            &[(
+                ".SRCINFO",
+                "pkgbase = bad\n\tpkgver = 1.0\n\tpkgrel = 1\n\tarch = any\n\npkgname = bad\n",
+            )],
+        );
+        store.sourceinfo(&source, None).await.unwrap_err();
+
+        set_parse_network(&db, true).await;
+        let sourceinfo = store.sourceinfo(&source, None).await.unwrap();
+        assert_eq!(sourceinfo.base.version.to_string(), "1.0-1");
+    }
+
+    /// `refresh` rebuilds a failed parse from another `parse_network` value,
+    /// even though the source did not move, and keeps the rebuilt one while
+    /// the setting keeps its new value.
+    #[tokio::test]
+    async fn refresh_redoes_a_failed_parse_when_parse_network_changes() {
+        let aur_root = tempfile::tempdir().unwrap();
+        create_unparseable_aur_repo(aur_root.path(), "bad");
+        let db = aurcache_db::testing::memory_db().await;
+        let TestStore { store, _checkouts } = store_with_db(aur_root.path(), &db);
+        let source = SourceData::Aur {
+            name: "bad".to_string(),
+        };
+        store.sourceinfo(&source, None).await.unwrap_err();
+        assert_eq!(store.refresh(&source).await.unwrap(), Refresh::Current);
+
+        set_parse_network(&db, true).await;
+        assert_eq!(store.refresh(&source).await.unwrap(), Refresh::Changed);
+        assert_eq!(store.refresh(&source).await.unwrap(), Refresh::Current);
+    }
+
+    /// A parse that succeeded stands whatever `parse_network` becomes: it is
+    /// not parsed, nor fetched, again.
+    #[tokio::test]
+    async fn a_successful_parse_is_kept_when_parse_network_changes() {
+        let aur_root = tempfile::tempdir().unwrap();
+        let repo_path = create_aur_git_repo(aur_root.path(), "good", "1.0");
+        let db = aurcache_db::testing::memory_db().await;
+        let TestStore { store, _checkouts } = store_with_db(aur_root.path(), &db);
+        let source = SourceData::Aur {
+            name: "good".to_string(),
+        };
+        store.sourceinfo(&source, None).await.unwrap();
+
+        commit_files(
+            &repo_path,
+            &[(
+                ".SRCINFO",
+                "pkgbase = good\n\tpkgver = 1.1\n\tpkgrel = 1\n\narch = x86_64\n\npkgname = good\n",
+            )],
+        );
+        set_parse_network(&db, true).await;
+        let sourceinfo = store.sourceinfo(&source, None).await.unwrap();
+        assert_eq!(sourceinfo.base.version.to_string(), "1.0-1");
     }
 
     /// A store, and the directory its checkouts live in, which goes when this

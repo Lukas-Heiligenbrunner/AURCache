@@ -277,6 +277,7 @@ ROUTES=(
     # Named on every row, set or not, so the page documents what a deployment
     # can pin rather than only reporting what it already pinned.
     "/settings|\$JOB_TIMEOUT|settings document their environment variables"
+    "/settings|\$PARSE_NETWORK|a PKGBUILD parse can be given the network from the settings page"
     "/settings|Builds|settings covers every section"
     "/settings|Backup|the settings page offers backup and restore"
     "/settings|Drop a dump here|a dump can be dropped as well as chosen"

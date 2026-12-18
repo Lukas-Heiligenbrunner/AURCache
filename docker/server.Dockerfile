@@ -67,7 +67,9 @@ FROM debian:bookworm-slim
 # so the server just needs a minimal glibc base. This must stay on the same
 # Debian release as the builder stage above (see the note there). Runtime deps:
 # ca-certificates (HTTPS to the AUR), bash (the alpm-pkgbuild-bridge PKGBUILD
-# parser is a bash script) and tzdata (so `TZ=Europe/Paris` resolves).
+# parser is a bash script), tzdata (so `TZ=Europe/Paris` resolves), and curl,
+# which the few PKGBUILDs that compute their version while being sourced
+# usually call (with `parse_network` on).
 #
 # The image's own `/etc/localtime` link to Etc/UTC goes: the compose files
 # bind-mount the host's over it, which would otherwise land on the link's
@@ -84,7 +86,7 @@ FROM debian:bookworm-slim
 # which the parse must not reach (and the sandbox then rightly refused to
 # parse at all).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates bash tzdata \
+    && apt-get install -y --no-install-recommends ca-certificates bash tzdata curl \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/localtime /etc/timezone \
     && groupadd --gid 58400 aurcache-parse \
