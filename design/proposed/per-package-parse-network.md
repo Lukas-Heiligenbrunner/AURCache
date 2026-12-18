@@ -8,7 +8,7 @@ and denied TCP. A few PKGBUILDs compute their version at top level
 nothing without the network. The only way to let them through is
 `parse_network`, which is one value for the whole server: turning it on for
 one package turns it on for every PKGBUILD that the server ever sources,
-including the ones of sources that are only being previewed.
+including sources that are only being previewed.
 
 A server-wide value serves neither of the two ways to run an instance:
 
@@ -70,15 +70,17 @@ File and line references are to `upstream/master` at `dce553f0`.
   (`build_cache_entry`, `snapshot.rs:1074`). `refresh` reapplies whichever
   patch the entry holds (`snapshot.rs:646`), not the patch of the package
   that it refreshes. The patched archive keeps the pristine's top-level
-  directory (`snapshot.rs:1065`), even when only the patched parse names the
-  pkgbase.
+  directory (`snapshot.rs:1065`), which can differ from the row's name that
+  a job is sent (`job_descriptor.rs:93`): the pristine's parse can fail, and
+  a patch can rename the pkgbase.
 - **A `Skip` or `MergePatches` restore writes the dump's package settings
   anyway.** `write_rows_txn` records the id of every row that exists
   (`restore.rs:785`, `:798`), and `write_settings` (`restore.rs:1017`)
-  writes the dump's package values for every recorded id, against its own
-  comment. A `MergePatches` row keeps its own source, so those values were
-  given for another one. An `Overwrite` restore writes only the values that
-  the dump carries, so the row keeps its others.
+  writes the dump's package values for every recorded id, although its
+  comment says that a skipped row is left alone. A `MergePatches` row keeps
+  its own source, so those values were given for another one. An `Overwrite`
+  restore writes only the values that the dump carries, so the row keeps its
+  others.
 - **The Settings page has the server-wide toggle**
   (`frontend-rs/src/screens/settings.rs:125`). A value set in the environment
   locks it.
@@ -97,16 +99,17 @@ File and line references are to `upstream/master` at `dce553f0`.
    default that the Settings page and a package can override. A value
    resolves `Pin -> Package -> Global -> Environment default -> Default`.
 3. `POST /package` takes an optional `parse_network`, `allow` or `deny`,
-   which the add stores as the package's own value. A new source is parsed
-   with it. An add that finds the source already tracked parses nothing of
-   the request's, and stores the value only when the request's patch is the
-   package's. Absent, a new package inherits.
-   `aurcli pkg add --parse-network allow|deny` and a three-way choice in the
-   add wizard send it.
+   which the add stores as the new package's own value. Absent, the package
+   inherits. The request is parsed under its value, or the server's without
+   one, and under `deny` when a package of the same source denies the
+   network on its own. A re-add of a tracked source without patched files
+   parses nothing, and an add with the field that ends at a tracked package
+   is refused. `aurcli pkg add --parse-network allow|deny` and a three-way
+   choice in the add wizard send it.
 4. Every parse for a tracked package resolves the setting with the package's
    id. `SnapshotStore` is told whose parse it is running, rather than reading
-   the server-wide value on its own. A write of a package's value resyncs its
-   dependencies.
+   the server-wide value on its own. A write of a package's value re-plans
+   its dependencies under the new value, as a patch edit does.
 5. A cached snapshot records the network access that its PKGBUILD was sourced
    with, success or failure, and a lookup is only served by a snapshot that
    matches its own. This generalizes the tag that a failed parse carries.
@@ -120,8 +123,8 @@ File and line references are to `upstream/master` at `dce553f0`.
 9. A restore writes package values only to rows that it imports or
    overwrites, and an `Overwrite` drops the old `parse_network` unless the
    dump carries one.
-10. Once roles exist, only administrators set the value, or change the
-    patch of a package that allows the network.
+10. Once roles exist, only administrators set or reset the value, or change
+    the patch of a package whose own value is `allow`.
 
 ## Details
 
@@ -153,14 +156,18 @@ A value resolves, highest first:
 `PARSE_NETWORK=false` is the deployment's "never": no package value, add
 request or Settings page change gives a parse the network.
 
-A package's access can change the dependencies that its PKGBUILD declares:
-one can add a dependency only when it is online. A write of a package's
-value is therefore followed by `package_resync_dependencies`
-(`package/update.rs:255`), as a patch edit is, whether it comes from the
-package's settings routes (`aurcache-api/src/settings.rs:222`, `:284`) or
-from an add (see "Add time"). A change of the server-wide value reaches a
-package that inherits it at the package's next update, which resyncs its
-graph (`update.rs:319`).
+A package's access can change the dependencies that its PKGBUILD declares.
+A write or a reset of a package's value (`aurcache-api/src/settings.rs:221`,
+`:283`) is therefore handled as `edit_package` (`package/update.rs:499`)
+handles a patch edit: it resolves the graph under the new value
+(`prepare_graph`, `update.rs:457`), commits the value, the edges and the
+pending builds' state together, then queues new dependencies' first builds
+(`update_unbuilt`, `update.rs:810`) and collects dropped ones
+(`collect_dropped`). A `deny` must always be writable: when the parse under
+the new value fails, the value is still written, the graph is left as it
+is, and the response carries the parse error. A change of the server-wide
+value reaches a package that inherits it at the package's next update,
+which resyncs its graph (`update.rs:319`).
 
 ### The environment: a pin and a default
 
@@ -183,41 +190,33 @@ convention that worker settings use.
 - **Both set.** The pin wins, and the server warns at startup, as a worker
   does for its own settings.
 - **`env_decides`** (`settings/mod.rs:86`) answers yes for a pinned setting
-  whatever the package: a pinned read never touches the database, which also
-  removes the per-lookup read described below for a pinned server.
+  whatever the package, so a pinned read never touches the database.
 - **`SettingSource`** (`aurcache-common/src/settings.rs:9`) gains no variant.
-  A pinned value reports `Env`, whose meaning ("forced by an environment
-  variable") becomes exact for this setting. A value from
-  `PARSE_NETWORK_DEFAULT` reports `Default`: it is the default in effect. A
-  worker reports its `_DEFAULT` as `EffectiveSource::EnvDefault`
+  A pinned value reports `Env` ("forced by an environment variable"), and a
+  value from `PARSE_NETWORK_DEFAULT` reports `Default`, the default in
+  effect. A worker reports its `_DEFAULT` as `EffectiveSource::EnvDefault`
   (`aurcache-common/src/worker_config.rs:190`), but a new `SettingSource`
   variant would fail to deserialize in every client released before it.
 - **Writes while pinned** are stored and not in effect, as a stored server
-  value is under a set variable. Removing the pin brings them back.
+  value is under a set variable.
 - **Frontend.** The Settings page and the package config screen already lock
   a row whose source is `Env` (`frontend-rs/src/screens/settings.rs:397`,
-  `:584`; `screens/package/config.rs:179`), so both toggles show locked under
-  a pin with no new logic. For a pinning setting, `EnvHelp`
-  (`frontend-rs/src/screens/settings.rs:310`), the hover text that every row
-  has, names both variables: `$PARSE_NETWORK` pins, `$PARSE_NETWORK_DEFAULT`
-  sets the default. `EnvNote` (`settings.rs:330`) and the package field's note
-  say "pinned by `$PARSE_NETWORK`; rename it to `$PARSE_NETWORK_DEFAULT` to
-  manage it here". The wizard shows its choice locked when the server-wide
-  entry's source is `Env`.
-- **Declarations and docs.** Settings' variables are declared by their
-  metadata, not in `server_env::ALL`. `declared()`
-  (`aurcache-common/tests/server_env.rs:34`) chains each pin's `default_env`
-  beside its `env_name`, and `keys_and_env_names_are_unique`
-  (`aurcache-common/src/settings.rs:473`) covers it too.
-  `environment-variables.md` gets a `PARSE_NETWORK_DEFAULT` row, and the
-  `PARSE_NETWORK` row says that it pins.
-- **Existing deployments** need nothing. No package value exists before this
-  change, and `PARSE_NETWORK` already outranks the Settings page, so a
-  deployment that sets it keeps that value for every package's own parse.
-  Under `PARSE_NETWORK=true`, two parses lose the network: previews, and a
-  patched source's pristine (see "The cache"). Such a deployment also gives
-  up the per-package value, and the note above names the rename that gets
-  it. No shipped compose file or package sets the variable.
+  `:584`; `screens/package/config.rs:179`), and the wizard's choice locks
+  the same way. For a pinning setting, `EnvHelp` (`settings.rs:310`), every
+  row's hover text, names both variables, and `EnvNote` (`settings.rs:330`)
+  and the package field's note say "pinned by `$PARSE_NETWORK`; rename it to
+  `$PARSE_NETWORK_DEFAULT` to manage it here".
+- **Declarations.** Settings' variables are declared by their metadata, not
+  in `server_env::ALL`. `declared()` (`aurcache-common/tests/server_env.rs:34`)
+  chains each pin's `default_env` beside its `env_name`, and
+  `keys_and_env_names_are_unique` (`aurcache-common/src/settings.rs:473`)
+  covers it too.
+- **Existing deployments** need nothing. `PARSE_NETWORK` already outranks
+  the Settings page, so a deployment that sets it keeps that value for every
+  package's own parse. Under `PARSE_NETWORK=true`, previews and a patched
+  source's pristine lose the network (see "The cache"), and the note above
+  names the rename that gives back the per-package value. No shipped compose
+  file or package sets the variable.
 
 The other server settings keep their single variable; they could adopt the
 same convention later, as a separate change.
@@ -226,7 +225,8 @@ same convention later, as a separate change.
 
 The bare `network: bool` that runs from `SnapshotStore` down to
 `Bridge::from_env` (`pkgbuild.rs:220`) becomes an enum, and the store's
-fetching methods take the scope to resolve it in:
+fetching methods take the scope to resolve it in. The setting itself stays a
+boolean, stored and in the environment.
 
 ```rust
 /// Whether a PKGBUILD may open TCP connections while the server parses it.
@@ -242,22 +242,18 @@ pub enum ParseScope {
     Package(i32),
     /// A source that is no package yet: the server's value.
     Server,
-    /// A source being added, with the value that its request carries.
-    Requested(NetworkAccess),
+    /// A value that the caller fixes: an add request's, or `Deny` for a
+    /// parse that never gets the network.
+    Fixed(NetworkAccess),
 }
 ```
 
-The pin outranks `Package` and `Server`. A `Requested` value is used as it
-is, with one check: the store refuses `Requested(Allow)` under
-`PARSE_NETWORK=false` with an error. The add refuses such a request before it
-reaches the store (see "Add time"); the store's check makes the pin hold for
-every caller. `Requested(Deny)` stays usable under `PARSE_NETWORK=true`: a
-parse without the network is never less safe, and the file methods parse
-with it (see "The cache").
-
-The setting itself stays a boolean (`true`/`false` stored and in the
-environment); `NetworkAccess` is what a resolved value is called once it
-leaves the settings code.
+The pin outranks `Package` and `Server`. A `Fixed` value is used as it is,
+with one check: the store refuses `Fixed(Allow)` under
+`PARSE_NETWORK=false` with an error, so that the pin holds for every caller;
+the add refuses such a request before it gets there (see "Add time").
+`Fixed(Deny)` stays usable under `PARSE_NETWORK=true`: a parse without the
+network is never less safe.
 
 `SnapshotStore::parse_network` (`snapshot.rs:275`) takes a `ParseScope` and
 calls `settings::get(db, key::PARSE_NETWORK, pkg_id)`. `sourceinfo`,
@@ -269,18 +265,16 @@ site listed above that has a `packages::Model` passes
 forwards it. Planned dependencies pass `ParseScope::Server`, and an add
 passes what "Add time" says.
 
-A preview therefore never gets the network: it only lists and reads files.
-It runs before the user has chosen anything, so on a permissive server it
-would otherwise source, with the network, the very PKGBUILD that the user is
-about to add with `deny`. This holds under `PARSE_NETWORK=true` as well.
+A preview only lists and reads files, so it never gets the network, even
+under `PARSE_NETWORK=true`. It runs before the user has chosen anything: on
+a permissive server it would otherwise source, with the network, the very
+PKGBUILD that the user is about to add with `deny`.
 
-The value is needed for every lookup of an entry whose PKGBUILD ran, success
-or failure, to compare it with the entry (see "The cache"). That is one query
-of `settings` per such lookup; it reads the server's row and the package's
-together. The cost falls on every patched package and every source
-without a usable `.SRCINFO`; an entry that a `.SRCINFO` answered still needs
-no read. `refresh` already reads the setting on every call. A pinned server
-and a `Requested` scope skip the read.
+Every lookup of an entry whose PKGBUILD ran, success or failure, needs the
+value to compare with the entry (see "The cache"): one query of `settings`,
+which reads the server's row and the package's together. An entry that a
+`.SRCINFO` answered needs no read, nor does a pinned server or a `Fixed`
+scope. `refresh` already reads the setting on every call.
 
 ### The cache
 
@@ -293,10 +287,10 @@ equal to it; that is `is_valid_for` (`snapshot.rs:88`), taking a
 it holds the lookup's patch and its active snapshot serves the lookup's
 access.
 
-Successes need the tag once a value can differ between packages. A success
-parsed with the network must not serve a package that denies it. A preview's
-success, parsed without the network, must not serve a package that allows
-it: a PKGBUILD can fall back to a wrong version when it cannot connect.
+Successes need the tag once a value can differ between packages: a success
+parsed with the network must not serve a package that denies it, and a
+preview's success must not serve a package that allows it, since a PKGBUILD
+can fall back to a wrong version when it cannot connect.
 
 A patched entry never sources its pristine with the network: its top level
 may be the very code that the patch replaces, and the patched parse needs
@@ -315,20 +309,21 @@ PKGBUILD in it. Offline pristines make such failures common, so the fallback
 takes the text only when it is one plain path component (no `/`, `$`,
 parentheses or quotes, and neither `.` nor `..`), and the checkout
 directory's name otherwise. That name only serves to read the pristine's
-files: a patched archive is packaged under the pkgbase that the patched
-parse resolved, since a container build looks for the directory of that
-name (`aurcache-build-agent/src/layout.rs:106`).
+files. A container build looks for the directory that the job's pkgbase
+names (`aurcache-build-agent/src/layout.rs:106`), and the job sends the
+row's name (`job_descriptor.rs:93`).
+`archive_bytes`, whose only caller serves a job's source
+(`aurcache-api/src/worker.rs:457`), therefore takes that name and returns
+the archive rooted under it, repacked when the cached root differs.
 
 - `get_or_fetch` (`snapshot.rs:661`) loses its `is_ok()` fast path
-  (`snapshot.rs:677`). That path serves any cached success without reading
-  the setting. Only one case still skips the read: an unpatched lookup of an
-  unpatched entry that a `.SRCINFO` answered, which serves every access.
-  Otherwise the scope's value is resolved, at the cost described above, and
-  an entry that serves the lookup is returned. A lookup with a patch reuses
-  the files of any cached entry and parses the patched PKGBUILD. A lookup
-  without a patch reuses a patched entry's pristine when that snapshot
-  serves its access. Anything else is checked out and parsed again, and the
-  entry replaced.
+  (`snapshot.rs:677`), which serves any cached success without reading the
+  setting. Only an unpatched lookup of an unpatched entry that a `.SRCINFO`
+  answered still skips the read. Otherwise an entry that serves the lookup
+  is returned. A lookup with a patch reuses the files of any cached entry
+  and parses the patched PKGBUILD. A lookup without a patch reuses a patched
+  entry's pristine when that snapshot serves its access. Anything else is
+  checked out and parsed again, and the entry replaced.
 - `refresh` (`snapshot.rs:629`) applies the patch that it is given, the
   refreshing package's, instead of the one that the entry holds, which may
   be another package's or an add's. It checks out the source and parses the
@@ -338,18 +333,21 @@ name (`aurcache-build-agent/src/layout.rs:106`).
   `Allow`: such a PKGBUILD computes its version from the network, which can
   change without a commit. Keeping that fresh parse costs nothing for an
   unpatched source, and one more parse of the patched PKGBUILD for a patched
-  one. A git package is refreshed at every version check, so it follows the
-  version that its PKGBUILD computes; an AUR package keeps following the
-  AUR's version.
+  one. When the patch does not apply to the fresh checkout, `refresh` still
+  replaces the entry with an unpatched one of that checkout and returns the
+  patch error, so the source editor shows the files that the patch has to
+  be fixed against. A git package is refreshed at every version check, so
+  it follows the version that its PKGBUILD computes; an AUR package keeps
+  following the AUR's version.
 - `get_or_fetch_any` (`snapshot.rs:721`), behind the file methods, returns
   any cached entry: listing and reading files never needs a parse. A miss is
-  parsed as `Requested(Deny)`, so neither a preview nor a patched package's
+  parsed as `Fixed(Deny)`, so neither a preview nor a patched package's
   source editor sources the upstream PKGBUILD with the network.
 
 A value that changes, for a package or for the server, therefore takes effect
-at the next lookup of each affected source, and only for sources whose
-PKGBUILD was actually run. No write path invalidates anything, and a restore
-needs no hook beyond writing the right values (see "Dumps").
+at the next lookup of each affected source whose PKGBUILD ran. No write
+invalidates the cache, and a restore needs no hook beyond writing the right
+values (see "Dumps").
 
 ### Add time
 
@@ -357,8 +355,8 @@ needs no hook beyond writing the right values (see "Dumps").
 
 ```rust
 /// The network access of this source's PKGBUILD while the server parses it,
-/// stored as the package's `parse_network`. Absent, nothing is stored, and
-/// a new package inherits the server's value.
+/// stored as the new package's `parse_network`. Absent, nothing is stored,
+/// and the package inherits the server's value.
 #[serde(default, skip_serializing_if = "Option::is_none")]
 pub parse_network: Option<NetworkAccess>,
 ```
@@ -369,67 +367,52 @@ source that should not get it on a server whose default (Settings page or
 `PARSE_NETWORK_DEFAULT`) allows it. A `deny` that could only be set after the
 add would come too late: the add is the first parse.
 
-- **A new source.** `add_package` (`aurcache-api/src/package.rs:274`) passes
-  the field to `package_add` (`package/add.rs:289`), which hands
-  `ParseScope::Requested(access)` to `resolve_srcinfo_to_spec` (`add.rs:163`)
-  for the requested source only, and `ParseScope::Server` without the field.
-  `PlannedPackage` (`add.rs:70`) carries the value for the requested
-  package, and `persist_plan` (`add.rs:511`) writes it as `true` or `false`
-  through `settings::write` in its transaction. The package's first version
-  check then resolves the same access from its own row, which matches the
-  entry that the add cached.
-- **A tracked source.** Before it parses, `add_resolved_source`
-  (`add.rs:350`), which a single and a bulk add share, looks for tracked rows
-  with the request's `source_data`. An AUR source names its pkgbase by then
-  (`resolve_source_pkgbase`, `add.rs:318`), so a git row that declares the
-  same pkgbase does not match. When exactly one row matches, nothing of the
-  request's is parsed. Otherwise the source is parsed, and a parse that
-  names a tracked pkgbase finds that row by pkgbase alone (`package_exists`,
-  `add.rs:137`). Either way, the add takes the already-tracked path
-  (`finalize_package_add`, `add.rs:206`): it marks the row directly
-  requested and refreshes its metadata, under the row's own value and patch.
-  Without the field, the request's patch is ignored there, as it is today.
-- **Storing on a tracked row.** With the field, that path stores the value
-  only when the row's source and patch are the request's. The request's
-  patch is diffed from its patched files against the pristine
-  (`build_patch_from_files`, `add.rs:150`), which only reads files. The
-  value is stored before the metadata refresh, which then runs under it, and
-  the dependencies are resynced after it (see "Scope and precedence").
-  Otherwise the add is refused with a 400 and changes nothing. The error
-  says whether the row has another source or another patch, and points to
-  `PATCH /package/<pkgbase>/settings/parse_network`, which sets a tracked
-  package's value.
+- **A re-add.** `add_resolved_source` (`add.rs:350`), which a single and a
+  bulk add share, first looks for tracked rows with the request's
+  `source_data`. An AUR source names its pkgbase by then
+  (`resolve_source_pkgbase`, `add.rs:318`). When exactly one row matches and
+  the request carries no patched files, nothing of the request's is parsed,
+  and the add goes to the already-tracked path. That includes a git source
+  whose pkgbase was renamed upstream: the row already builds what it names.
+- **The parse.** Any other request is parsed as it is today
+  (`resolve_srcinfo_to_spec`, `add.rs:163`), under
+  `ParseScope::Fixed(access)` with the field and `ParseScope::Server`
+  without, never under a tracked row's value. When a row of the same source
+  has `deny` as its own value, the parse runs as `Fixed(Deny)`: an add never
+  lifts a deny, and patched files never borrow a row's `allow`. Patched files
+  that rename the pkgbase still make a row of their own.
+- **A new package.** `PlannedPackage` (`add.rs:70`) carries the request's
+  value for the requested package, and `persist_plan` (`add.rs:511`) writes
+  it as `true` or `false` through `settings::write` in its transaction.
+- **An already-tracked package.** A re-add, or a parse that names a tracked
+  pkgbase (`package_exists`, `add.rs:137`), takes the already-tracked path
+  (`finalize_package_add`, `add.rs:206`). It marks the row directly
+  requested and calls `refresh_source_metadata` under the row's own value
+  and patch; the request's patch is ignored, as it is today. A request that
+  carries the field is refused there with a 400 that changes nothing and
+  points to `PATCH /package/<pkgbase>/settings/parse_network`, which sets a
+  tracked package's value. For a re-add, the refusal comes before anything
+  is parsed.
 - **Under a pin.** A request whose value contradicts `PARSE_NETWORK` is
   refused with a 400 that names the variable, before anything is fetched or
-  parsed. Ignored, an `allow` would fail later with the cause one step
+  parsed: ignored, an `allow` would fail later with the cause one step
   removed, and a `deny` would be sourced with the network. A value that
-  agrees with the pin is stored, and takes effect if the pin goes. A
-  settings write under a pin is stored and not in effect; an add is
-  stricter, because it acts on the value at once.
+  agrees with the pin is stored, and takes effect if the pin goes.
 - **Batches.** `AddPackages` does not gain the field. Targeting is shared
   across a batch, and one value for a whole batch is the server-wide setting
   under another name. A source that fails in a batch reports why, and is
   added on its own.
 - **CLI.** `aurcli pkg add --parse-network allow|deny` (`AddPackageArgs`,
-  `aurcache-cli/src/cli.rs:624`), a clap value enum over `NetworkAccess`. One
-  flag with a value maps onto the field as it is, and leaving it out is
-  visibly "inherit"; a `--parse-network`/`--no-parse-network` pair needs a
-  conflict rule and reads as if the negative were the default. The flag sends
-  the single-package request, as `--patch` does
-  (`aurcache-cli/src/packages.rs:150-158`), and is refused with more than one
-  package.
-- **Error text.** `explain_network_need` (`pkgbuild.rs:324`) only knows
-  that the parse had no network. Its text is cached with a failure, which
-  serves every scope of the same access, and a patched parse's failure is
-  returned uncached (`snapshot.rs:1062`). The diagnosis becomes a typed error
-  that names the command, on both paths, and `ParseFailure` records it for a
-  pristine. The way out is added where the context is known:
-  - "set the package's `parse_network`": the store, for `Package`;
-  - "add it with `allow`": the store for `Requested`, and the add for the
-    requested source under `Server`; a bulk add also says to add the source
-    on its own;
-  - "add the dependency first, on its own, with `allow`", naming it: the
-    dependency planner, since the dependent's flag does not reach it.
+  `aurcache-cli/src/cli.rs:624`), a clap value enum over `NetworkAccess`:
+  leaving it out is visibly "inherit", where a `--no-parse-network` flag
+  would read as the default. The flag sends the single-package request, as
+  `--patch` does (`aurcache-cli/src/packages.rs:150-158`), and is refused
+  with more than one package.
+- **Error text.** `explain_network_need` (`pkgbuild.rs:324`) runs in every
+  parse, patched or not, and only knows that the parse had no network. Its
+  text is cached with a failure, which serves every scope of the same
+  access, so it names every way out: set the package's `parse_network`, or
+  add the source with `allow`; a dependency is added on its own first.
 - **Compatibility.** The field only travels in a request. An older server
   ignores it, since `AddPackage` does not deny unknown fields: an `allow`
   fails as the add does today, and a `deny` is not honoured. The CLI does not
@@ -437,18 +420,16 @@ add would come too late: the add is the first parse.
   (`aurcache-common/src/version.rs:9`). No response carries `NetworkAccess`:
   settings responses keep `parse_network` as a boolean entry.
 - **Dumps.** A dump carries package values for `parse_network`. A restore
-  writes package values only to rows that it imported or overwrote:
-  `write_settings` takes each row's outcome. A `Skip` row keeps its own
-  values, and so does a `MergePatches` row, which also keeps its own source,
-  so a dump's `allow` never lands on a source that it was not given for.
-  This holds for every package setting. An `Overwrite` gives the row the
-  dump's source, so it also deletes the package's `parse_network` value when
-  the dump carries none: an `allow` given for the old source must not pass to
-  the new one. An older server restores the server-wide value and drops the
-  package values, since it writes a package value only for a package-scoped
-  setting (`write_settings`, `restore.rs:1024`). `DUMP_SCHEMA_VERSION`
-  (`aurcache-common/src/api/dump.rs:22`) does not change for it: a bump
-  would refuse every such restore, not only the ones that carry the value.
+  writes package values, of every setting, only to rows that it imported or
+  overwrote (`write_settings` takes each row's outcome). A `Skip` row keeps
+  its own, and so does a `MergePatches` row, which keeps its own source too.
+  An `Overwrite` gives the row the dump's source, so it also deletes the
+  package's `parse_network` when the dump carries none: an `allow` given for
+  the old source must not pass to the new one. An older server restores the
+  server-wide value and drops the package values (`write_settings`,
+  `restore.rs:1024`). `DUMP_SCHEMA_VERSION`
+  (`aurcache-common/src/api/dump.rs:22`) does not change: a bump would
+  refuse every such restore, not only the ones that carry the value.
 - **Scope of the field.** It is about the network during the server's parse
   and nothing else. A later design for per-package grants at build time
   (`sandbox-attempt-awareness.md`, section 6) may fold it into a broader
@@ -480,11 +461,10 @@ with `deny`, in the same way.
 ### Two packages on one source
 
 `SourceData::cache_key` (`aurcache-common/src/source.rs:244`) identifies the
-source, not the package. Two rows share a git source only when its pkgbase
-changed between two adds (a rename upstream, or a patch that renames it); AUR
-rows do not share one. If the two disagree on the setting or on the patch,
-the entry is rebuilt whenever the other package was the last to use it,
-which is slow and correct.
+source, not the package. Two rows share a source when an add's patched files
+rename the pkgbase, on a git or an AUR source. If the two disagree on the
+setting or on the patch, the entry is rebuilt whenever the other package was
+the last to use it, which is slow and correct.
 
 ### Trust, UI and the activity log
 
@@ -492,25 +472,34 @@ There are no roles today: whoever can sign in can already change the
 server-wide value, so the package value is open to the same people. Once
 roles exist, only administrators set `parse_network`: server-wide, for a
 package, and through an add request, which is refused for a member when it
-carries `parse_network` at all. The parse runs on the server host, so this
-is a decision about the server. On a permissive server, every source that a
-member adds is therefore parsed with the network, since only an
-administrator can send `deny`.
+carries the field at all. For a package, a reset needs the same as a write
+(`PATCH` and `DELETE /package/<pkgbase>/settings/<key>`,
+`aurcache-api/src/settings.rs:221`, `:283`), since it lifts a `deny` on a
+permissive server. The parse runs on the server host, so this is a decision
+about the server. On a permissive server, every
+source that a member adds is therefore parsed with the network, since only
+an administrator can send `deny`.
 
 A patch is code that runs under the package's value. Once roles exist,
-changing the patch of a package whose value resolves to `allow` also needs
-an administrator, on both routes that set one:
+changing the patch of a package whose own value is `allow` also needs an
+administrator, on both routes that set one:
 `PUT /package/<pkgbase>/source/file` (`aurcache-api/src/package.rs:439`) and
 `PATCH /package/<pkgbase>` (`:309`). Both parse the new patch under the
 package's scope (`edit_package`, `package/update.rs:499`), so a member could
-otherwise add a top-level `curl` to an allowed package. Until roles exist,
-`PARSE_NETWORK=false` is the control that no signed-in user can lift.
+otherwise add a top-level `curl` to an allowed package. An `allow` that a
+package inherits needs no such rule: a member gets the same network for any
+source that they add. A `MergePatches` restore that adopts a dump's patch
+also parses it under the package's value (`fill_source_facts`,
+`restore.rs:1062`). Restoring is an administrator's action; if roles ever let
+anyone else restore, such a restore adopts no patch onto a package whose own
+value is `allow`. Until roles exist, `PARSE_NETWORK=false` is the control
+that no signed-in user can lift.
 
 In the scopes of `design/proposed/api-tokens.md`, the package value, an add
-request that carries the field and a patch change of an allowed package need
-`settings:write`, as the server-wide value does, and not only
-`packages:write`. This amends that doc, which puts package settings under
-`packages:write`.
+request that carries the field and a patch change of a package whose own
+value is `allow` need `settings:write`, as the server-wide value does, and
+not only `packages:write`. This amends that doc, which puts package settings
+under `packages:write`.
 
 What `allow` grants should be stated where it is given: the PKGBUILD's top
 level runs on the server host with that host's network position, at every
@@ -524,20 +513,18 @@ environment, no writes, 60 s).
   Reset for a package override, which together are the same three states.
 - **Add wizard** (`frontend-rs/src/screens/package_add.rs`): a three-way
   choice, "Network while parsing": "Server default (denied)", "Allow",
-  "Deny". It is offered when the wizard adds a single source, queued or
-  typed, as the editor is (`single_source`, `package_add.rs:755`). The first
-  is selected, and names the value that the server-wide entry of
-  `GET /settings` resolves to, so the user sees what inheriting means today.
-  The help text of "Allow" states what `allow` grants, as described above. A
-  source with "Allow" or "Deny" is sent through `POST /package`
+  "Deny", offered when the wizard adds a single source, queued or typed, as
+  the editor is (`single_source`, `package_add.rs:755`). The first is
+  selected, and names what the server-wide entry of `GET /settings` resolves
+  to. The help text of "Allow" states what `allow` grants. A source with
+  "Allow" or "Deny" is sent through `POST /package`
   (`frontend-rs/src/progress.rs:555`), as a source with edits already is.
-  Under a pin the choice is shown locked on the pinned value.
 - **Settings page**: the description of the server-wide toggle
   (`frontend-rs/src/screens/settings.rs:128`) says that it is the default for
   every package.
 - **Activity log**: a change on the config screen already records
   `SettingChanged { key, pkg }` (`aurcache-api/src/settings.rs:237`). An add
-  that stores a value, `allow` or `deny`, emits the same event beside
+  that stores a value on its new package emits the same event beside
   `PackageAdded`, by the same user. No new event.
 
 ### Docs
@@ -549,12 +536,12 @@ Each doc changes in the step that changes what it describes:
   with a new `PARSE_NETWORK_DEFAULT` row, the precedence line in `AGENTS.md`,
   the doc of `SettingSource` (`aurcache-common/src/settings.rs:5`) and the
   header of `aurcache-utils/src/settings/mod.rs`.
-- **The package value** (step 5): `docs/docs/Configuration/package-parsing.md`
+- **The package value** (step 6): `docs/docs/Configuration/package-parsing.md`
   describes it in place of "a global setting today", says that previews and
   a patched source's pristine parse without the network even under
   `PARSE_NETWORK=true`, and limits its note that a source that did parse is
   not parsed again to a source that a `.SRCINFO` answered.
-- **The add flag** (step 6): the same page, and the CLI's help.
+- **The add flag** (step 7): the same page, and the CLI's help.
 
 `design/proposed/sandbox-attempt-awareness.md` already calls `parse_network`
 the per-package escape hatch, which this makes true.
@@ -567,68 +554,75 @@ defects that exist today, and do not depend on the rest.
 1. **Restore writes package values only to rows that it imports or
    overwrites.** `write_settings` takes each row's outcome and writes no
    package value for a `Skip` or a `MergePatches` row. Both are bugs for
-   every package setting already: a skipped row loses its own values, and a
-   merged row, which keeps its own source, takes values that were given for
-   the dump's. Fixing it first keeps a later restore from turning a local
-   `deny` into a dump's `allow`. Tests: a `Skip` restore, and a
-   `MergePatches` restore that adopts a patch, each keep the package's own
-   values.
+   every package setting already: a skipped row's values are overwritten for
+   every key that the dump carries, and a merged row, which keeps its own
+   source, takes values that were given for the dump's. Fixing it first
+   keeps a later restore from turning a local `deny` into a dump's `allow`.
+   Tests: a `Skip` restore, and a `MergePatches` restore that adopts a
+   patch, each keep the package's own values.
 2. **`refresh` applies the package's own patch.** It takes the patch of the
    package that it refreshes, and replaces an entry that holds another one.
-   Today it reapplies the entry's patch, so when two packages share a source,
-   a patch of one that no longer applies fails the other's update. Test: two
-   packages on one source with different patches each refresh to their own.
-3. **A safe fallback directory.** `fallback_pkgbase` takes one plain path
-   component, and a patched archive is packaged under the pkgbase that its
-   parse resolved. Tests: a PKGBUILD that fails to parse, with
-   `pkgname=${_repo##*/}` or `pkgname=..`, still takes its patch; the
-   patched archive's directory is the pkgbase that the patched parse names.
+   When that patch does not apply, it caches the fresh checkout unpatched and
+   returns the error. Today it reapplies the entry's patch, so when two
+   packages share a source, a patch of one that no longer applies fails the
+   other's update. Tests: two packages on one source with different patches
+   each refresh to their own; a patch that no longer applies leaves the
+   editor reading the new commit's files.
+3. **A safe fallback directory and the job's archive root.**
+   `fallback_pkgbase` takes one plain path component, and `archive_bytes`
+   roots a job's archive at the job's pkgbase. Tests: a PKGBUILD that fails
+   to parse, with `pkgname=${_repo##*/}` or `pkgname=..`, still takes its
+   patch; a patch that renames the pkgbase, at the add or in a later edit,
+   gives the job an archive under the row's name.
 4. **Pin and default in the environment.** `EnvRole`, `resolve` and
    `env_decides` for a pinning setting, `PARSE_NETWORK_DEFAULT` declared, the
    startup warning, `EnvHelp` and `EnvNote` on the Settings page, and the
    docs on the order. The setting is still global here, so `PARSE_NETWORK`
    behaves as it does today and only the default variable is new.
-   `scripts/test-frontend.sh:280` asserts that the row names
-   `$PARSE_NETWORK`, which still holds, and gains a check for
-   `$PARSE_NETWORK_DEFAULT`. Tests: the pin and the default around a stored
-   server value for the key, the pin winning when both are set, and the
-   order of an `EnvRole::ServerValue` setting unchanged.
-5. **Package scope and the store.** `Scope::Package`, `NetworkAccess`,
-   `ParseScope`, `sourced` on the snapshot in place of
-   `ParseFailure::had_network`, the lookup rules in `get_or_fetch`, `refresh`
-   parsing `Allow` entries again, the pristine of a patched entry parsed
-   without the network, the dependency resync after a package's value is
-   written or reset, the `Overwrite` restore dropping the old value, and
-   every call site passing its package. A tracked package can then be
-   allowed through `PATCH /package/<pkgbase>/settings/parse_network`. Under
-   `PARSE_NETWORK=true`, previews and patched pristines lose the network
-   from this step, and `package-parsing.md` says so. Tests: a package value
-   under and without the pin; `Requested(Allow)` refused under
-   `PARSE_NETWORK=false`; an entry cached without the network is parsed
-   again for a package that allows it, a success cached with the network is
-   parsed again for a package that denies it, and a `.SRCINFO`-backed entry
-   is served without reading the setting; a preview does not poison a
-   tracked package's entry; a patched package that allows the network has
-   its pristine parsed without it; a refresh by a package that allows the
-   network parses again with the commit unchanged; writing a package's value
-   resyncs its dependencies; an `Overwrite` restore without the value drops
-   it. The existing tests on a changed server-wide value keep passing.
-6. **Add request.** `AddPackage::parse_network`, the lookup of a tracked row
-   of the same source before the parse, the value written in `persist_plan`
-   or on a tracked row of the same source and patch, followed by the
-   resync, the refusals, the `SettingChanged` event,
-   `aurcli pkg add --parse-network allow|deny`, the error text with its way
-   out. Tests in `aurcache-utils/tests/add.rs`: the requested source is
-   parsed with the request's value in both directions, its dependencies are
-   not, and the stored row matches; an add with the field that finds the
-   package tracked with the same source and patch stores the value before
-   its metadata refresh; one that finds another source, or another patch,
-   is refused and changes nothing, including an AUR add whose pkgbase a git
-   row tracks; adding a tracked package again without the field, with or
-   without patched files, parses nothing of the request's, so neither a
-   member's patch nor a patched package's pristine runs with the network;
-   a dependency that needs the network fails with a message that names it.
-7. **Frontend.** The config-screen toggle, the wizard choice, the Settings
+   `scripts/test-frontend.sh:280`, which asserts that the row names
+   `$PARSE_NETWORK`, gains a check for `$PARSE_NETWORK_DEFAULT`. Tests: the
+   pin and the default around a stored server value, the pin winning when
+   both are set, and the order of an `EnvRole::ServerValue` setting
+   unchanged. A screenshot of the new hover text and note in the pull
+   request.
+5. **The store's scope.** `NetworkAccess`, `ParseScope`, `sourced` on the
+   snapshot in place of `ParseFailure::had_network`, the lookup rules in
+   `get_or_fetch`, and every call site passing its package. `Package` still
+   resolves the server-wide value and the file methods still parse a miss
+   under it, so no parse changes its access. Tests: `Fixed(Allow)` refused
+   under `PARSE_NETWORK=false`; a success cached under one access is parsed
+   again for a lookup under the other; a `.SRCINFO`-backed entry is served
+   without reading the setting. The existing tests on a changed server-wide
+   value keep passing.
+6. **Package scope.** `Scope::Package`, a package's own value resolved for
+   `Package`, previews and patched pristines parsed without the network,
+   `refresh` parsing `Allow` entries again, the re-plan when a package's
+   value is written or reset, and the `Overwrite` restore dropping the old
+   value. A tracked package can then be allowed through
+   `PATCH /package/<pkgbase>/settings/parse_network`. Under
+   `PARSE_NETWORK=true`, previews and patched pristines lose the network from
+   this step, and `package-parsing.md` says so. Tests: a package value under
+   and without the pin; a preview does not poison a tracked package's entry;
+   a patched package that allows the network has its pristine parsed without
+   it; a refresh by a package that allows the network parses again with the
+   commit unchanged; a value that adds a dependency commits with its edge,
+   and the dependency gets its first build; a `deny` whose parse fails is
+   still written; an `Overwrite` restore without the value drops it.
+7. **Add request.** `AddPackage::parse_network`, the re-add check before the
+   parse, the request's scope with a row's own `deny` winning, the value
+   written in `persist_plan`, the refusals, the `SettingChanged` event,
+   `aurcli pkg add --parse-network allow|deny`, and the hint. Tests in
+   `aurcache-utils/tests/add.rs`: the requested source is parsed with the
+   request's value in both directions, its dependencies are not, and the
+   stored row matches; a re-add without patched files parses nothing of the
+   request's, so a patched allowed package's pristine does not run with the
+   network; a re-add with patched files is parsed under the server's value,
+   not the row's `allow`, and without the network when the row denies it;
+   patched files that rename the pkgbase add a second row; an add with the
+   field that finds the package tracked, before or after the parse, is
+   refused and changes nothing; a dependency that needs the network fails
+   with the hint.
+8. **Frontend.** The config-screen toggle, the wizard choice, the Settings
    page wording. Screenshots in the pull request.
 
 ## Known limitations
@@ -643,13 +637,15 @@ defects that exist today, and do not depend on the rest.
 - A dependency that needs the network has to be added by hand first, and is
   then directly requested: it stays when its dependent is removed.
 - A batch cannot set the value for one of its sources.
-- An add finds a tracked package before the parse only by its exact source.
+- Only a re-add of the exact source, without patched files, skips the parse.
   A git source that differs from the tracked row's (another URL, ref or
-  subfolder) is parsed under the server-wide value, since only the parse
-  names its pkgbase. On a permissive server, a denied package's PKGBUILD is
-  then sourced once with the network and the result discarded. On a strict
-  server, a package that needs `allow` fails with the parse error when it is
-  added again, instead of being found tracked.
+  subfolder), or a request with patched files, is parsed under the request's
+  value or the server's. On a permissive server, a denied package's
+  PKGBUILD reached through another source is then sourced once with the
+  network. On a strict server, adding a package that needs `allow` again
+  that way fails with the parse error, instead of finding it tracked.
+- A re-add of a git source that was renamed upstream finds the row of the
+  old name, which already builds it, rather than adding the new name.
 - A change of the server-wide value, or of the environment, reaches the
   dependencies of a package that inherits it only at that package's next
   update.
@@ -661,9 +657,8 @@ defects that exist today, and do not depend on the rest.
 - A changed value costs each affected source one fetch and parse at its next
   lookup; two packages that share a source and disagree pay it on every
   alternation. Each refresh of a patched package that allows the network
-  parses its patched PKGBUILD once more.
-- A lookup of an entry whose PKGBUILD ran costs a query of `settings`, cache
-  hit or not.
+  parses its patched PKGBUILD once more, and a lookup of an entry whose
+  PKGBUILD ran costs a query of `settings`, cache hit or not.
 
 ## Alternatives
 
@@ -672,19 +667,21 @@ defects that exist today, and do not depend on the rest.
   default allows the network, and the add is the first parse, so a value set
   afterwards is too late. Not chosen.
 - **A general capability set for the parse** (`grants: [network, …]`). Leaves
-  room for more. The parse profile has one thing that can safely be granted,
-  TCP: writes, or reads of the server's state, would defeat the sandbox, so
-  the set would have one valid member for good, and it cannot express `deny`
-  without a second list. Build-time grants are a different question, with
-  their own design. Not chosen.
+  room for more, but TCP is the one thing that the parse profile can safely
+  grant: writes, or reads of the server's state, would defeat the sandbox.
+  It cannot express `deny` without a second list. Build-time grants are a
+  different question, with their own design. Not chosen.
 - **A one-off allowance on the add, with nothing stored.** Smallest change:
   the request field and nothing else. The add succeeds and the first version
   check fails, so the package stops tracking its upstream. Not chosen.
+- **Store the field on a package that the add finds tracked.** Saves a
+  request, but needs the request matched to the row, patch included, and a
+  patch rebuilt from patched files differs from the row's after any upstream
+  commit. The settings route does the job. Not chosen.
 - **Retry after failure as the only add-time path** (the error offers "allow
-  the network for this source and retry"). Needs the failure to carry a
-  machine-readable kind, where today the hint is a text heuristic over the
-  PKGBUILD's top level, and it needs the same request field underneath; a
-  script using the CLI cannot answer a prompt. Worth adding to the wizard
+  the network for this source and retry"). Needs a machine-readable failure
+  kind where the hint is a text heuristic, and the same request field
+  underneath; a script cannot answer a prompt. Worth adding to the wizard
   later, on top of the field.
 - **A server-wide allowlist of sources** (a list setting of pkgbases or URL
   patterns). Works before a row exists and covers dependencies without an add
@@ -716,9 +713,8 @@ defects that exist today, and do not depend on the rest.
   change to `resolve`. The environment then cannot say "never", and the
   package screen's lock on an `Env` value would hide a toggle that the API
   accepts. Not chosen.
-- **Parse on a worker.** A networked parse would run where builds already
-  run with the network, and the server would never source a PKGBUILD that
-  can connect out. It needs a new job kind, so the next worker protocol, and
+- **Parse on a worker.** The server would never source a PKGBUILD that can
+  connect out. It needs a new job kind, so the next worker protocol, and
   makes the add and the version check wait on a worker. Too large for this
   problem; the package setting would remain the switch if it is done later.
 - **Patch the PKGBUILD instead** (hard-code `pkgver` in a patch). Works today
