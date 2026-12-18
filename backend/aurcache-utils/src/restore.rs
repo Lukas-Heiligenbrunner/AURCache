@@ -413,6 +413,8 @@ pub async fn apply(
     // names, so that pass 3 can recognise them. Until this is done for *all* of
     // them, resolving any one would fall through to the AUR and adopt a package
     // in place of one the dump carried.
+    // Every package whose edges this restore could not make. Passes 2 and 3
+    // add to it.
     // A set: pass 3 tests every touched package against it, which is quadratic
     // over a `Vec`.
     let mut unresolved = HashSet::new();
@@ -429,7 +431,8 @@ pub async fn apply(
                 format!(
                     "imported, but its source could not be read, so other packages \
                          will not find it by its split package names or what it provides: {e:#}. \
-                         Fix the source and restore again with --on-existing overwrite."
+                         Fix the source and restore again with --on-existing overwrite. \
+                         {KEEPS_UNNEEDED}"
                 ),
             )
             .await;
@@ -445,8 +448,27 @@ pub async fn apply(
         if unresolved.contains(pkgbase) {
             continue;
         }
-        let Ok(Some(row)) = package_row(db, pkgbase).await else {
-            continue;
+        let row = match package_row(db, pkgbase).await {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(e) => {
+                services.activity.emit(Event::RestorePackageFailed {
+                    pkg: pkgbase.as_str().into(),
+                    step: RestoreStep::Dependencies,
+                    error: format!("{e:#}"),
+                });
+                report_failure(
+                    &progress,
+                    pkgbase,
+                    format!(
+                        "imported, but its row could not be read, so its dependencies \
+                             were not resolved: {e:#}. {KEEPS_UNNEEDED}"
+                    ),
+                )
+                .await;
+                unresolved.insert(pkgbase.clone());
+                continue;
+            }
         };
         restored.push(row.id);
         // Edges only: removing orphans now would take a dependency-only
@@ -463,17 +485,26 @@ pub async fn apply(
                 pkgbase,
                 format!(
                     "imported, but its dependencies could not be resolved, so it will not \
-                         build until they are: {e:#}"
+                         build until they are: {e:#}. {KEEPS_UNNEEDED}"
                 ),
             )
             .await;
+            unresolved.insert(pkgbase.clone());
         }
     }
 
     // What the dump carried and nothing now needs, once every edge is known.
     // Only what this restore wrote is a candidate: a package some concurrent
     // add has inserted but not linked yet is not the restore's to judge.
-    if let Err(e) =
+    // An unresolved package has no edges, or old ones that can be out of date,
+    // so a package that it needs can seem unneeded. Then the restore removes
+    // no package.
+    if !unresolved.is_empty() {
+        tracing::info!(
+            "restore removes no package, packages unresolved: {}",
+            unresolved.len()
+        );
+    } else if let Err(e) =
         crate::package::live_check::live_check(db, &services.store, &services.repo, &restored, &[])
             .await
     {
@@ -498,6 +529,11 @@ pub async fn apply(
         .await;
     }
 }
+
+/// What an unresolved package means for the rest of the restore, as its
+/// failure report says.
+const KEEPS_UNNEEDED: &str =
+    "The restore does not remove unneeded packages, because this package can need them.";
 
 /// Report that restoring `pkgbase` failed -- the dump as a whole when empty.
 ///
