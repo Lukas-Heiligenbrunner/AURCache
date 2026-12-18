@@ -16,11 +16,14 @@ use aurcache_common::api::dump::{
 use aurcache_common::api::worker::ApprovalStatus;
 use aurcache_db::api_tokens;
 use aurcache_db::helpers::time::now_secs;
+use aurcache_db::helpers::txn::begin_snapshot;
 use aurcache_db::prelude::{ApiTokens, Packages, Settings, WorkerSettings, Workers};
 use aurcache_db::{packages, settings, workers};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+};
 use std::path::{Path, PathBuf};
 
 use crate::ssh::SshFiles;
@@ -59,11 +62,22 @@ pub async fn build_dump(
     aurcache_version: &str,
     secrets: Option<&SecretSources>,
 ) -> anyhow::Result<Dump> {
+    // The files are not in the snapshot. Reading them just before it starts
+    // keeps them close to the rows, and keeps slow file reads from holding
+    // SQLite's only connection.
+    let secret_files = match secrets {
+        Some(sources) => Some(read_secret_files(sources).await?),
+        None => None,
+    };
+    // Every database read uses one snapshot. Otherwise, a restore or an edit
+    // that commits between two reads can pair the old source of a package with
+    // its new settings.
+    let txn = begin_snapshot(db).await?;
     // Ordered by name so two dumps of the same instance are byte-identical and
     // a dump kept in git shows only real changes.
     let package_rows = Packages::find()
         .order_by_asc(packages::Column::Name)
-        .all(db)
+        .all(&txn)
         .await?;
 
     let mut packages = DumpPackages::new();
@@ -89,12 +103,13 @@ pub async fn build_dump(
         );
     }
 
-    let settings = build_settings(db, &pkgbase_of_id).await?;
-    let secrets = match secrets {
-        Some(sources) => Some(build_secrets(db, sources).await?),
+    let settings = build_settings(&txn, &pkgbase_of_id).await?;
+    let secrets = match secret_files {
+        Some(files) => Some(build_secrets(&txn, files).await?),
         None => None,
     };
-    let workers = build_workers(db, secrets.is_some()).await?;
+    let workers = build_workers(&txn, secrets.is_some()).await?;
+    txn.commit().await?;
 
     Ok(Dump {
         manifest: DumpManifest {
@@ -114,7 +129,16 @@ pub async fn build_dump(
     })
 }
 
-/// Read the CA, the token hashes, the signing key and the SSH files.
+/// The secrets that are kept as files.
+struct SecretFiles {
+    ca_cert_pem: String,
+    ca_key_pem: String,
+    signing_key: Option<Vec<u8>>,
+    ssh_key: Option<Vec<u8>>,
+    known_hosts: Option<Vec<u8>>,
+}
+
+/// Read the CA, the signing key and the SSH files.
 ///
 /// The CA and the keys are read from their files rather than from a loaded
 /// `Ca` or key, deliberately: there is no method anywhere that hands out a
@@ -123,22 +147,27 @@ pub async fn build_dump(
 ///
 /// The SSH files are carried only when they are the server's own: an
 /// operator who supplies one keeps it, and a restore never writes it.
-async fn build_secrets(
-    db: &DatabaseConnection,
-    sources: &SecretSources,
-) -> anyhow::Result<DumpSecrets> {
+async fn read_secret_files(sources: &SecretSources) -> anyhow::Result<SecretFiles> {
     let key_path = aurcache_signing::KeyConfig::from_env(&sources.ca_dir)
         .key
         .path()
         .to_path_buf();
     let ca_dir = sources.ca_dir.clone();
     let ca = tokio::task::spawn_blocking(move || aurcache_ca::Ca::load(&ca_dir)).await??;
-    let signing_key = read_file(Some(&key_path)).await?;
-    let ssh_key = read_file(sources.ssh.key.own()).await?;
-    let known_hosts = read_file(sources.ssh.known_hosts.own()).await?;
-    let ca_cert_pem = ca.ca_cert_pem().to_owned();
-    let ca_key_pem = ca.private_key_pem().to_owned();
+    Ok(SecretFiles {
+        ca_cert_pem: ca.ca_cert_pem().to_owned(),
+        ca_key_pem: ca.private_key_pem().to_owned(),
+        signing_key: read_file(Some(&key_path)).await?,
+        ssh_key: read_file(sources.ssh.key.own()).await?,
+        known_hosts: read_file(sources.ssh.known_hosts.own()).await?,
+    })
+}
 
+/// The secret files, with the token hashes from the database.
+async fn build_secrets(
+    db: &DatabaseTransaction,
+    files: SecretFiles,
+) -> anyhow::Result<DumpSecrets> {
     let tokens = ApiTokens::find()
         .order_by_asc(api_tokens::Column::Username)
         .all(db)
@@ -151,12 +180,12 @@ async fn build_secrets(
         .collect();
 
     Ok(DumpSecrets {
-        ca_cert_pem,
-        ca_key_pem,
+        ca_cert_pem: files.ca_cert_pem,
+        ca_key_pem: files.ca_key_pem,
         tokens,
-        signing_key,
-        ssh_key,
-        known_hosts,
+        signing_key: files.signing_key,
+        ssh_key: files.ssh_key,
+        known_hosts: files.known_hosts,
     })
 }
 
@@ -174,7 +203,7 @@ async fn read_file(path: Option<&Path>) -> anyhow::Result<Option<Vec<u8>>> {
 /// A per-package setting whose package is gone is dropped: it names a package
 /// the dump does not carry, so a restore would have nowhere to put it.
 async fn build_settings(
-    db: &DatabaseConnection,
+    db: &DatabaseTransaction,
     pkgbase_of_id: &BTreeMap<i32, String>,
 ) -> anyhow::Result<DumpSettings> {
     let mut dumped = DumpSettings::default();
@@ -210,7 +239,7 @@ async fn build_settings(
 /// Only approved ones: a pending enrolment is a decision nobody has made yet,
 /// and restoring it would carry an unanswered question into the new instance.
 async fn build_workers(
-    db: &DatabaseConnection,
+    db: &DatabaseTransaction,
     with_certificates: bool,
 ) -> anyhow::Result<Vec<DumpWorker>> {
     let rows = Workers::find()
