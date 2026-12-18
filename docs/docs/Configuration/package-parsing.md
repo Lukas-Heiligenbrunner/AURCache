@@ -69,7 +69,17 @@ Everything else stays: the parse still cannot read or write the server's
 state, still gets no secrets in its environment, and is still isolated from the
 processes around it. It is a global setting today,
 so turn it on only if you would run those packages' `pkgver` command yourself.
-Set it on the Settings page, or in the environment.
+Set it on the Settings page, or in the environment; a value set in the
+environment overrides the Settings page, which then shows the setting locked.
+A change on the Settings page needs no restart: the next parse of a source that
+failed, a retried add included, uses the new value. A source that did parse,
+with a wrong version for want of the network for instance, is not parsed again
+when the setting changes, only once its commit moves or the server restarts.
+
+The container images ship `curl` but not `git`, so they cannot parse a PKGBUILD
+that runs `git ls-remote` while being sourced. An unpatched source that ships a
+`.SRCINFO` is not affected, since the server reads that instead. A native
+install uses whatever the host has.
 
 `AURCACHE_PROTECTED_DIR` names further directories to keep unreadable
 (colon-separated). It adds to the list above rather than replacing it. In the

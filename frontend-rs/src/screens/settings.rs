@@ -122,6 +122,15 @@ fn SettingsSections(
                 editor: Editor::Toggle,
                 save,
             }
+            SettingRow {
+                setting: Setting::ParseNetwork,
+                label: "Network while parsing",
+                description: "Let PKGBUILDs use the network while the server parses them, for the few that look up their version online. A parse can then connect to whatever the server can, so turn this on only if you trust the sources you add.",
+                value: settings.parse_network.value.to_string(),
+                source: settings.parse_network.source,
+                editor: Editor::Toggle,
+                save,
+            }
         }
 
         Section { title: "Default date format",
