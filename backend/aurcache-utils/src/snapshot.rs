@@ -938,20 +938,31 @@ async fn checkout_and_parse(
 
 /// Read a file from a package checkout, which the package's repository wrote.
 ///
-/// Only a regular file is read. The server reads these unconfined, and a
-/// repository may commit a symlink -- `.SRCINFO` pointing at the server's
-/// environment file would otherwise be read, parsed and its lines reported.
-/// A symlinked file is treated as unreadable, which sends a `.SRCINFO` to the
-/// sandboxed PKGBUILD parse instead.
-fn read_checkout_file(path: &Path) -> std::io::Result<String> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
+/// Only a regular file is read, and a symlink is unreadable. The server reads
+/// these unconfined, and a repository may commit a symlink -- `.SRCINFO`
+/// pointing at the server's environment file would otherwise be read, parsed
+/// and its lines reported. The link is refused when the file is opened rather
+/// than checked beforehand, so nothing can change it in between; only the
+/// file itself is checked, not the directories above it.
+pub(crate) fn read_checkout_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        // Non-blocking, so that a FIFO cannot hold the open before the
+        // regular-file check refuses it.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("{} is not a regular file", path.display()),
         ));
     }
-    std::fs::read_to_string(path)
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    Ok(content)
 }
 
 /// Refuse a package directory that resolves outside its checkout: a

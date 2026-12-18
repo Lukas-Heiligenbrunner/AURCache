@@ -349,14 +349,22 @@ fn explain_network_need(error: anyhow::Error, content: &str, network: bool) -> a
 /// Parse a PKGBUILD file, applying workarounds for common issues found in
 /// real-world PKGBUILDs that makepkg accepts but `alpm-srcinfo` rejects.
 pub fn parse_pkgbuild(path: &Path, network: bool) -> anyhow::Result<SourceInfoV1> {
-    let bridge = Bridge::from_env(network)?;
+    parse_file(&Bridge::from_env(network)?, path)
+}
+
+/// Parse the PKGBUILD at `path` with `bridge`, then again with its known-bad
+/// source URLs fixed.
+///
+/// The retry reads the file unconfined, so it reads only a regular file: a
+/// PKGBUILD linking to a file that the parse may not read would otherwise be
+/// read here and parsed from a copy. When it cannot be read, the parse's own
+/// error stands.
+fn parse_file(bridge: &Bridge, path: &Path) -> anyhow::Result<SourceInfoV1> {
     bridge.parse(path).or_else(|error| {
-        // A PKGBUILD that cannot be read (missing, unreadable or not
-        // UTF-8) has nothing to fix, and the parse's error stands.
-        let Ok(content) = std::fs::read_to_string(path) else {
+        let Ok(content) = crate::snapshot::read_checkout_file(path) else {
             return Err(error);
         };
-        retry_fixed(&bridge, error, &content)
+        retry_fixed(bridge, error, &content)
     })
 }
 
@@ -688,6 +696,46 @@ pub(crate) mod tests {
         );
         assert!(!marker.exists(), "wrote outside the PKGBUILD's directory");
         assert!(!own_marker.exists(), "wrote in the PKGBUILD's directory");
+    }
+
+    /// A PKGBUILD linking to a protected one is not parsed, even though the
+    /// retry with fixed source URLs parses the same content as a file.
+    #[test]
+    fn a_linked_pkgbuild_is_not_parsed_on_retry() {
+        if !bridge_available() {
+            eprintln!("skipping: aurcache-sandbox or alpm-pkgbuild-bridge not installed");
+            return;
+        }
+        let protected = tempfile::tempdir().unwrap();
+        // Closed to other users, as a protected directory must be for a
+        // parse run as root to start at all.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(protected.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let target = protected.path().join("PKGBUILD");
+        std::fs::write(
+            &target,
+            "pkgname=private\npkgver=1\npkgrel=1\narch=('any')\n\
+             source=('git+https://example.com/private.git?signed/')\n\
+             sha256sums=('SKIP')\npackage() {\n  :\n}\n",
+        )
+        .unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let link = source.path().join("PKGBUILD");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        std::fs::copy(&target, copy.path().join("PKGBUILD")).unwrap();
+        let bridge = bridge_protecting(protected.path());
+
+        // The control: as a file of its own, the content fails the first
+        // parse and parses on retry.
+        assert!(bridge.parse(&copy.path().join("PKGBUILD")).is_err());
+        parse_file(&bridge, &copy.path().join("PKGBUILD")).unwrap();
+        let result = parse_file(&bridge, &link);
+
+        assert!(result.is_err(), "parsed a protected PKGBUILD: {result:?}");
     }
 
     /// With `parse_network` on, the parse is told so -- and nothing else
