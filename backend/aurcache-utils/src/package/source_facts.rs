@@ -4,12 +4,14 @@
 use crate::publish::names_of;
 use crate::snapshot::SnapshotStore;
 use alpm_srcinfo::SourceInfoV1;
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow};
+use aurcache_common::build_deps::Install;
 use aurcache_db::lists::{JsonList, Platforms};
 use aurcache_db::packages;
 use aurcache_db::packages::SourceData;
 use aurcache_db::prelude::Packages;
 use aurcache_deps::PkgDeps;
+use sea_orm::sea_query::LockType;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DatabaseConnection, EntityTrait,
     QuerySelect,
@@ -39,32 +41,43 @@ pub(crate) async fn pkg_deps(
     Ok(SourceFacts { sourceinfo, deps })
 }
 
-/// Lock the row of `parsed` in `txn`.
+/// Lock the row of `parsed` in `txn`, and return it.
 ///
 /// Return an error if the row no longer exists. Also return an error if the
-/// source, the patch, the platforms or the build flags differ from `parsed`.
-/// A parse reads these fields, so a parse of `parsed` is then stale.
+/// source, the patch, the platforms or the checks that the build flags run
+/// differ from `parsed`. A parse and the dependencies that it resolves read
+/// these, so a parse of `parsed` is then stale.
+///
+/// The lock is `FOR NO KEY UPDATE` on Postgres: unlike `FOR UPDATE`, it lets
+/// the foreign-key check of another transaction's new dependency edge go
+/// through, so two packages that depend on each other can sync at once.
 pub(crate) async fn lock_unchanged<C: ConnectionTrait>(
     txn: &C,
     parsed: &packages::Model,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<packages::Model> {
     let current = Packages::find_by_id(parsed.id)
-        .lock_exclusive()
+        .lock(LockType::NoKeyUpdate)
         .one(txn)
         .await?
         .ok_or_else(|| anyhow!("package {} no longer exists", parsed.name))?;
+    let checks = |row: &packages::Model| Install::of(row.build_flags.as_slice()).checks();
     if current.source_data != parsed.source_data
         || current.patch != parsed.patch
         || current.platforms != parsed.platforms
-        || current.build_flags != parsed.build_flags
+        || checks(&current) != checks(parsed)
     {
-        bail!(
-            "the configuration of package {} changed during this operation. \
-             Retry with the current configuration.",
-            parsed.name
-        );
+        return Err(configuration_changed(&parsed.name));
     }
-    Ok(())
+    Ok(current)
+}
+
+/// The error for a package whose configuration changed since an operation
+/// read it.
+pub(crate) fn configuration_changed(name: &str) -> anyhow::Error {
+    anyhow!(
+        "the configuration of package {name} changed during this operation. \
+         Retry with the current configuration."
+    )
 }
 
 /// Record on the row of `parsed` the names that `deps` says it builds and

@@ -1,7 +1,9 @@
 use crate::package::add::insert_dependency;
 use crate::package::edges::{Declaration, resolve_edges};
 use crate::package::error::PackageError;
-use crate::package::source_facts::{SourceFacts, lock_unchanged, pkg_deps, record_source_names};
+use crate::package::source_facts::{
+    SourceFacts, configuration_changed, lock_unchanged, pkg_deps, record_source_names,
+};
 use crate::services::Services;
 use crate::vcs_check::{SourcesMoved, resolve_vcs_commits, vcs_sources_moved};
 use anyhow::{Context, anyhow};
@@ -134,8 +136,13 @@ pub async fn package_update_all_outdated(services: &Services) -> anyhow::Result<
     // own and moves on.
     for listed in pkg_models {
         // Read the row again: an edit during the pass would otherwise make
-        // the update refuse a row that this pass read minutes ago.
-        let pkg = match Packages::find_by_id(listed.id).one(db).await {
+        // the update refuse a row that this pass read minutes ago. A build
+        // published during the pass clears the flag, and the row is skipped.
+        let fresh = Packages::find_by_id(listed.id)
+            .filter(packages::Column::OutOfDate.eq(true))
+            .one(db)
+            .await;
+        let pkg = match fresh {
             Ok(Some(pkg)) => pkg,
             Ok(None) => continue,
             Err(e) => {
@@ -461,9 +468,11 @@ async fn sync_dependency_graph(
 ) -> anyhow::Result<HashMap<String, DepInfo>> {
     let graph = prepare_graph(services, pkg_model, deps).await?;
     let txn = aurcache_db::helpers::txn::begin_write(&services.db).await?;
-    lock_unchanged(&txn, pkg_model).await?;
     sync_dependency_rows(&txn, pkg_model.id, &graph).await?;
     let unblocked = crate::worker_complete::resync_pending_builds(&txn, pkg_model.id).await?;
+    // Last, so that this transaction locks the builds before the package, as a
+    // claim does. A refusal still rolls back everything above.
+    lock_unchanged(&txn, pkg_model).await?;
     txn.commit().await?;
     announce_unblocked(services, &unblocked).await;
     Ok(graph)
@@ -536,7 +545,11 @@ pub async fn edit_package(
         None
     };
     let txn = aurcache_db::helpers::txn::begin_write(&services.db).await?;
-    lock_unchanged(&txn, original).await?;
+    let current = lock_unchanged(&txn, original).await?;
+    // This writes all the flags, so it must not overwrite another edit of them.
+    if current.build_flags != original.build_flags {
+        return Err(configuration_changed(&original.name));
+    }
     packages::ActiveModel {
         id: Set(original.id),
         patch: Set(proposed.patch.clone()),
@@ -797,6 +810,12 @@ async fn update_dependency(
     visited: &mut HashSet<i32>,
     needed_by: &str,
 ) -> anyhow::Result<()> {
+    // Read the row again: the updates of its siblings can take minutes, and an
+    // edit in that time would otherwise make this update refuse.
+    let dep = Packages::find_by_id(dep.id)
+        .one(&services.db)
+        .await?
+        .ok_or_else(|| anyhow!("dependency {} no longer exists", dep.name))?;
     let results = package_update_inner(services, dep.clone(), Rebuild::Always, trigger, visited)
         .await?
         .builds();
@@ -2924,7 +2943,11 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        let before = row().await;
+        // A stale write would replace the sentinel. `lock_unchanged` does not
+        // compare `provides`, so the sentinel does not cause the refusal.
+        let mut sentinel = row().await.into_active_model();
+        sentinel.provides = Set(Some(JsonList::new(["sentinel"])));
+        let before = sentinel.update(db).await.unwrap();
 
         let error = crate::package::source_facts::record_source_names(db, stale, &deps)
             .await
@@ -2935,5 +2958,59 @@ mod tests {
             "{error:#}"
         );
         assert_eq!(row().await, before);
+    }
+
+    /// `--noprepare` changes no parse, so a resync of the row read before an
+    /// edit added it still records the edge. An edit of that row refuses,
+    /// because an edit writes all the flags.
+    #[tokio::test]
+    async fn a_flag_that_keeps_the_checks_refuses_only_an_edit() {
+        let server = MockServer::start().await;
+        let TestClient { client, _repos } =
+            client_with_empty_official_repos(format!("{}/rpc/v5", server.uri())).await;
+        let db = aurcache_db::testing::memory_db().await;
+        let dir = tempdir().unwrap();
+        commit_pkgbuild(
+            &Repository::init(dir.path()).unwrap(),
+            "initial",
+            "1.0.0",
+            &["mydep"],
+        );
+        let TwoProviders {
+            parent: stale,
+            by_name,
+            ..
+        } = two_providers_of_one_name(&db, dir.path()).await;
+        let checkouts = tempdir().unwrap();
+        let services = services(
+            &db,
+            SnapshotStore::with_checkout_root(checkouts.path().to_path_buf()),
+            client,
+        );
+        let mut edited = stale.clone().into_active_model();
+        edited.build_flags = Set(aurcache_db::lists::BuildFlags::new(["--noprepare"]));
+        edited.update(&db).await.unwrap();
+
+        super::package_resync_dependencies(&services, &stale)
+            .await
+            .unwrap();
+        let dependees: Vec<i32> = Dependencies::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|edge| edge.dependee_id)
+            .collect();
+        assert_eq!(dependees, [by_name.id]);
+
+        let mut proposed = stale.clone();
+        proposed.platforms = "x86_64;aarch64".parse().unwrap();
+        let error = super::edit_package(&services, &stale, &proposed)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("changed during this operation"),
+            "{error:#}"
+        );
     }
 }
