@@ -345,7 +345,9 @@ async fn package_row(
 /// it saves. What such a package does *not* have is its `provides` and split
 /// package names, so a dependency naming one of those will not find it; the
 /// entry says so, because it is the difference between a restore that worked
-/// and one that looks like it did.
+/// and one that looks like it did. A failed package also stops the restore from
+/// removing unneeded packages, because its missing edges can make a needed
+/// package seem unneeded.
 pub async fn apply(
     services: &Services,
     ca_dir: &std::path::Path,
@@ -413,10 +415,10 @@ pub async fn apply(
     // names, so that pass 3 can recognise them. Until this is done for *all* of
     // them, resolving any one would fall through to the AUR and adopt a package
     // in place of one the dump carried.
-    // Every package whose edges this restore could not make. Passes 2 and 3
-    // add to it.
-    // A set: pass 3 tests every touched package against it, which is quadratic
-    // over a `Vec`.
+    //
+    // `unresolved` holds every package whose edges this restore could not
+    // make, in pass 2 or 3. It is a set because pass 3 tests every touched
+    // package against it: over a `Vec`, that is quadratic.
     let mut unresolved = HashSet::new();
     for pkgbase in &applied.touched {
         if let Err(e) = fill_source_facts(db, store, pkgbase).await {
@@ -462,7 +464,8 @@ pub async fn apply(
                     pkgbase,
                     format!(
                         "imported, but its row could not be read, so its dependencies \
-                             were not resolved: {e:#}. {KEEPS_UNNEEDED}"
+                             were not resolved: {e:#}. Restore again with --on-existing overwrite. \
+                             {KEEPS_UNNEEDED}"
                     ),
                 )
                 .await;
@@ -485,7 +488,8 @@ pub async fn apply(
                 pkgbase,
                 format!(
                     "imported, but its dependencies could not be resolved, so it will not \
-                         build until they are: {e:#}. {KEEPS_UNNEEDED}"
+                         build until they are: {e:#}. Fix them and restore again with \
+                         --on-existing overwrite. {KEEPS_UNNEEDED}"
                 ),
             )
             .await;
@@ -496,12 +500,12 @@ pub async fn apply(
     // What the dump carried and nothing now needs, once every edge is known.
     // Only what this restore wrote is a candidate: a package some concurrent
     // add has inserted but not linked yet is not the restore's to judge.
-    // An unresolved package has no edges, or old ones that can be out of date,
-    // so a package that it needs can seem unneeded. Then the restore removes
-    // no package.
+    // An unresolved package has no edges, or old ones that can be out of date.
+    // A package that it needs can then seem unneeded, so the restore removes
+    // none.
     if !unresolved.is_empty() {
         tracing::info!(
-            "restore removes no package, packages unresolved: {}",
+            "restore keeps the unneeded packages, because some packages are unresolved: {}",
             unresolved.len()
         );
     } else if let Err(e) =

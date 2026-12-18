@@ -87,7 +87,8 @@ struct TestClient {
 }
 
 /// The headline: authored state in, derived state out.
-/// An AUR client whose official repositories are read and hold nothing.
+/// An AUR client whose official repositories are read and hold nothing, and
+/// whose AUR refuses the connection, so that a lookup there fails at once.
 ///
 /// Restore resolves sources, and resolution asks the repositories first, so a
 /// client that has never read them refuses to answer. Present-and-empty is how
@@ -107,7 +108,7 @@ async fn client_with_empty_official_repos() -> TestClient {
         std::fs::write(dir.path().join(format!("{repo}.db.tar.gz")), &archive).unwrap();
     }
     let client = aurcache_deps::AurClient::with_urls_and_paths(
-        "http://unused.invalid/rpc/v5",
+        "http://127.0.0.1:1/rpc/v5",
         dir.path().join("no-mirrorlist"),
         dir.path().to_path_buf(),
     );
@@ -1587,24 +1588,40 @@ struct AppRestore {
 /// Restore a dump that carries `app` from `app_source` and `mylib` from a
 /// readable git source under `sources`.
 async fn restore_app_and_mylib(sources: &std::path::Path, app_source: GitSourceSpec) -> AppRestore {
+    struct Carried {
+        name: &'static str,
+        is_requested: bool,
+        spec: GitSourceSpec,
+    }
     let source = aurcache_db::testing::memory_db().await;
     let mylib = git_package(&sources.join("mylib"), "mylib", &[]);
     let mut ids = HashMap::new();
-    for (name, requested, spec) in [("app", true, app_source), ("mylib", false, mylib)] {
+    for carried in [
+        Carried {
+            name: "app",
+            is_requested: true,
+            spec: app_source,
+        },
+        Carried {
+            name: "mylib",
+            is_requested: false,
+            spec: mylib,
+        },
+    ] {
         let row = packages::ActiveModel {
-            name: Set(name.to_string()),
+            name: Set(carried.name.to_string()),
             status: Set(BuildState::Active),
             out_of_date: Set(false),
             build_flags: Set(Default::default()),
             platforms: Set("x86_64".parse().unwrap()),
-            source_data: Set(SourceData::Git { spec }),
-            directly_requested: Set(requested),
+            source_data: Set(SourceData::Git { spec: carried.spec }),
+            directly_requested: Set(carried.is_requested),
             ..Default::default()
         }
         .insert(&source)
         .await
         .unwrap();
-        ids.insert(name, row.id);
+        ids.insert(carried.name, row.id);
     }
     // The dump does not carry this edge. It only makes the source database real.
     aurcache_db::dependencies::ActiveModel {
@@ -1656,11 +1673,13 @@ async fn restore_app_and_mylib(sources: &std::path::Path, app_source: GitSourceS
     AppRestore { target, failures }
 }
 
-/// Check that `app` alone failed, that its report says why the restore kept
-/// the packages that it did not need, and that `mylib` stayed with its setting.
-async fn assert_mylib_kept(restore: &AppRestore) {
+/// Check that `app` alone failed, in the step that `step` names, that its
+/// report says why the restore kept the packages that it did not need, and that
+/// `mylib` stayed with its setting.
+async fn assert_mylib_kept(restore: &AppRestore, step: &str) {
     let failures = &restore.failures;
     assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures["app"].contains(step), "{failures:?}");
     assert!(
         failures["app"].contains("does not remove unneeded packages"),
         "the failure does not say that the restore kept what it seemed not to need: {failures:?}"
@@ -1696,7 +1715,11 @@ async fn a_dependency_of_an_unreadable_package_survives_the_restore() {
         r#ref: "HEAD".to_string(),
         subfolder: String::new(),
     };
-    assert_mylib_kept(&restore_app_and_mylib(sources.path(), app).await).await;
+    assert_mylib_kept(
+        &restore_app_and_mylib(sources.path(), app).await,
+        "its source could not be read",
+    )
+    .await;
 }
 
 /// A dependency-only package stays, with its settings, when the restore cannot
@@ -1707,9 +1730,31 @@ async fn a_dependency_of_an_unreadable_package_survives_the_restore() {
 #[tokio::test]
 async fn a_dependency_of_an_unresolvable_package_survives_the_restore() {
     let sources = tempfile::tempdir().unwrap();
-    // The AUR cannot resolve `nosuchdep`: the client has no AUR to ask.
+    // The AUR cannot resolve `nosuchdep`: the client cannot reach it.
     let app = git_package(&sources.path().join("app"), "app", &["mylib", "nosuchdep"]);
-    assert_mylib_kept(&restore_app_and_mylib(sources.path(), app).await).await;
+    assert_mylib_kept(
+        &restore_app_and_mylib(sources.path(), app).await,
+        "its dependencies could not be resolved",
+    )
+    .await;
+}
+
+/// A restore that resolves every package still removes a dependency-only
+/// package that nothing needs.
+#[tokio::test]
+async fn an_unneeded_package_goes_when_every_package_resolves() {
+    let sources = tempfile::tempdir().unwrap();
+    let app = git_package(&sources.path().join("app"), "app", &[]);
+    let restore = restore_app_and_mylib(sources.path(), app).await;
+    assert!(restore.failures.is_empty(), "{:?}", restore.failures);
+    let names: Vec<String> = Packages::find()
+        .all(&restore.target)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(names, ["app"]);
 }
 
 /// A clear removes every package first, so a patch here conflicts with
