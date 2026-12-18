@@ -468,11 +468,11 @@ async fn sync_dependency_graph(
 ) -> anyhow::Result<HashMap<String, DepInfo>> {
     let graph = prepare_graph(services, pkg_model, deps).await?;
     let txn = aurcache_db::helpers::txn::begin_write(&services.db).await?;
+    // Lock the package first, as an edit and a delete do. A demotion can then
+    // deadlock with a claim, which locks the build first, but both retry.
+    lock_unchanged(&txn, pkg_model).await?;
     sync_dependency_rows(&txn, pkg_model.id, &graph).await?;
     let unblocked = crate::worker_complete::resync_pending_builds(&txn, pkg_model.id).await?;
-    // Last, so that this transaction locks the builds before the package, as a
-    // claim does. A refusal still rolls back everything above.
-    lock_unchanged(&txn, pkg_model).await?;
     txn.commit().await?;
     announce_unblocked(services, &unblocked).await;
     Ok(graph)
@@ -2960,42 +2960,75 @@ mod tests {
         assert_eq!(row().await, before);
     }
 
-    /// `--noprepare` changes no parse, so a resync of the row read before an
-    /// edit added it still records the edge. An edit of that row refuses,
-    /// because an edit writes all the flags.
-    #[tokio::test]
-    async fn a_flag_that_keeps_the_checks_refuses_only_an_edit() {
+    /// The setup reads `git-parent` while its source declares `mydep`, which
+    /// no edge records yet.
+    struct DeclaresMydep {
+        db: DatabaseConnection,
+        services: Services,
+        /// The row that the setup read.
+        stale: packages::Model,
+        /// The package that the edge to `mydep` points to.
+        by_name: packages::Model,
+        _server: MockServer,
+        _repos: tempfile::TempDir,
+        _source: tempfile::TempDir,
+        _checkouts: tempfile::TempDir,
+    }
+
+    async fn declares_mydep() -> DeclaresMydep {
         let server = MockServer::start().await;
         let TestClient { client, _repos } =
             client_with_empty_official_repos(format!("{}/rpc/v5", server.uri())).await;
         let db = aurcache_db::testing::memory_db().await;
-        let dir = tempdir().unwrap();
+        let source = tempdir().unwrap();
         commit_pkgbuild(
-            &Repository::init(dir.path()).unwrap(),
+            &Repository::init(source.path()).unwrap(),
             "initial",
             "1.0.0",
             &["mydep"],
         );
         let TwoProviders {
-            parent: stale,
-            by_name,
-            ..
-        } = two_providers_of_one_name(&db, dir.path()).await;
+            parent, by_name, ..
+        } = two_providers_of_one_name(&db, source.path()).await;
         let checkouts = tempdir().unwrap();
         let services = services(
             &db,
             SnapshotStore::with_checkout_root(checkouts.path().to_path_buf()),
             client,
         );
+        DeclaresMydep {
+            db,
+            services,
+            stale: parent,
+            by_name,
+            _server: server,
+            _repos,
+            _source: source,
+            _checkouts: checkouts,
+        }
+    }
+
+    /// `--noprepare` changes no parse, so a resync of the row read before an
+    /// edit added it still records the edge. An edit of that row refuses,
+    /// because an edit writes all the flags.
+    #[tokio::test]
+    async fn a_flag_that_keeps_the_checks_refuses_only_an_edit() {
+        let DeclaresMydep {
+            db,
+            services,
+            stale,
+            by_name,
+            ..
+        } = &declares_mydep().await;
         let mut edited = stale.clone().into_active_model();
         edited.build_flags = Set(aurcache_db::lists::BuildFlags::new(["--noprepare"]));
-        edited.update(&db).await.unwrap();
+        edited.update(db).await.unwrap();
 
-        super::package_resync_dependencies(&services, &stale)
+        super::package_resync_dependencies(services, stale)
             .await
             .unwrap();
         let dependees: Vec<i32> = Dependencies::find()
-            .all(&db)
+            .all(db)
             .await
             .unwrap()
             .into_iter()
@@ -3005,12 +3038,40 @@ mod tests {
 
         let mut proposed = stale.clone();
         proposed.platforms = "x86_64;aarch64".parse().unwrap();
-        let error = super::edit_package(&services, &stale, &proposed)
+        let error = super::edit_package(services, stale, &proposed)
             .await
             .unwrap_err();
         assert!(
             error.to_string().contains("changed during this operation"),
             "{error:#}"
         );
+    }
+
+    /// The platforms decide which architecture-specific dependencies a parse
+    /// reads. A graph sync from a parse of the row read before an edit of the
+    /// platforms adds no edge.
+    #[tokio::test]
+    async fn a_graph_sync_after_an_edit_of_the_platforms_adds_no_edge() {
+        let DeclaresMydep {
+            db,
+            services,
+            stale,
+            ..
+        } = &declares_mydep().await;
+        let deps = stale_deps(services, stale).await;
+        let mut edited = stale.clone().into_active_model();
+        edited.platforms = Set("x86_64;aarch64".parse().unwrap());
+        edited.update(db).await.unwrap();
+
+        let error = super::sync_dependency_graph(services, stale, &deps)
+            .await
+            .err()
+            .expect("the graph sync must refuse the stale row");
+
+        assert!(
+            error.to_string().contains("changed during this operation"),
+            "{error:#}"
+        );
+        assert_eq!(Dependencies::find().count(db).await.unwrap(), 0);
     }
 }
