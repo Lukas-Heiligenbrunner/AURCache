@@ -34,6 +34,13 @@ several releases is each of their sections in turn, oldest first.
   another user on the host, or a PKGBUILD parse in the hybrid image.
   Make an existing one `0700`, owned by the worker's user. The hybrid image no
   longer creates it beforehand.
+- **Only root can read `server.env` and `worker.env`.** The native packages
+  now install `/etc/aurcache/server.env` and `/etc/aurcache/worker.env` with
+  mode `0600`. These files hold secrets, such as the database password, the
+  OAuth client secret and the enrollment token. The service manager reads
+  them as root, so no other user needs them. An upgrade keeps a file that you
+  edited, and its mode `0644` with it. After the upgrade, run
+  `chmod 600 /etc/aurcache/*.env`.
 
 ### How the Docker worker builds
 

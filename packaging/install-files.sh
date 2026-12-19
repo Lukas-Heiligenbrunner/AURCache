@@ -51,7 +51,9 @@ server)
     install -Dm755 "$BINDIR/aurcache" "$PKGDIR/usr/bin/aurcache"
     install -Dm644 "$PKG/aurcache.service" \
         "$PKGDIR/usr/lib/systemd/system/aurcache.service"
-    install -Dm644 "$PKG/server.env" "$PKGDIR/etc/aurcache/server.env"
+    # Only root can read it. It holds secrets, and systemd reads it as root
+    # before the service drops to its user.
+    install -Dm600 "$PKG/server.env" "$PKGDIR/etc/aurcache/server.env"
     ;;
 worker)
     declare_from aurcache-worker
@@ -73,7 +75,8 @@ worker)
     # Paths a PKGBUILD must never read; see the file for why it is not an
     # environment variable.
     install -Dm644 "$PKG/sandbox-protected" "$PKGDIR/etc/aurcache/sandbox-protected"
-    install -Dm644 "$PKG/worker.env" "$PKGDIR/etc/aurcache/worker.env"
+    # Only root can read it, for the same reason as server.env.
+    install -Dm600 "$PKG/worker.env" "$PKGDIR/etc/aurcache/worker.env"
     # The directory as sudo's own package makes it: `install -D` would make it
     # 755, and pacman warns on every install that it differs.
     install -dm750 "$PKGDIR/etc/sudoers.d"
