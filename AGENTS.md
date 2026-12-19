@@ -106,6 +106,10 @@ E2E_SKIP_BUILD=1 E2E_LEGS="restart stop" ./tests/e2e/topologies/kube/run.sh   # 
 # what release-binaries.yml attaches to a GitHub release. Linux targets are static
 # musl through cargo-zigbuild (needs zig and cargo-zigbuild); macOS ones build on a Mac.
 ./scripts/build-cli-binaries.sh --target aarch64-unknown-linux-musl   # default: every target this host builds
+
+# release components (see "Releasing" below), then update their AUR packages
+./scripts/release.sh [--no-push] aurcache-server 0.7.0 aurcache-worker 0.6.1   # one commit, a tag each
+./scripts/release-aur.sh [--dry-run] aurcache-worker
 ```
 
 ### Which end-to-end suite to run
@@ -159,6 +163,30 @@ Unit and integration tests are cheap (backend ~8s, frontend <1s) and should be
 the reflex. They render components directly, though, so they cannot see whether
 the page boots — `test-frontend.sh` is what covers that, and every rendering
 defect this frontend has had was of that kind.
+
+### Releasing
+
+Each component has its own version and is tagged `<component>-v<version>`:
+`aurcache-server`, `aurcache-worker` (with the demo worker),
+`aurcache-worker-docker`, `aurcache-worker-kube`, `aurcache-sandbox` and
+`aurcache-cli`. The tag starts the builds of the component's images
+(`docker-build.yml`, `docker-worker-publish.yml`) or of the CLI archives
+(`release-binaries.yml`). The legacy `v*` tags start nothing. See
+`design/in-progress/worker-protocol-versioning.md`, "Component versions".
+
+A maintainer releases from their own machine, because CI has no AUR key and
+no crates.io token. Both scripts ask before they push anything:
+
+1. `scripts/release.sh <component> <version>...`, on a clean `master` that
+   is the same as GitHub's, bumps the crates of one or more components, makes
+   one commit, tags it for each component and pushes. With the CLI, it also
+   bumps and publishes `aurcache-common` and `aurcache-client` when they
+   changed since the last CLI release.
+2. `scripts/release-aur.sh <component>`, once the tag is on GitHub, points
+   `packaging/<component>` at the tag, builds it in a clean chroot, pushes it
+   to the AUR, and opens a pull request for the submodule bump. It changes
+   only the version and the source. Push any other PKGBUILD change, such as
+   a new dependency, to the AUR first, with a `pkgrel` bump.
 
 ## High-level architecture
 
