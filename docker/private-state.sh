@@ -24,3 +24,12 @@ for dir in \
     mkdir -p "$dir"
     chmod 0700 "$dir"
 done
+
+# The hybrid image keeps its environment file in /etc/aurcache. In any image,
+# a bind mount of a file under /etc/aurcache makes Docker create the directory
+# with mode 755. Removing the "other" bits is enough for the parse, unless the
+# directory belongs to the parse user or its group. A closed directory stays
+# as it is, because it can be a read-only mount.
+if [ -d /etc/aurcache ] && [ -n "$(find /etc/aurcache -maxdepth 0 -perm /o=rwx)" ]; then
+    chmod o-rwx /etc/aurcache
+fi

@@ -365,7 +365,7 @@ fn parse_user(private: &[PathBuf]) -> Result<ParseUser, String> {
 /// than `nobody`.
 ///
 /// A path that does not exist protects nothing and needs nothing: a server
-/// that has not yet written its logs, `/etc/aurcache` in a container.
+/// that has not yet written its logs, `/etc/aurcache` in the split server image.
 fn check_closed(path: &Path, user: ParseUser) -> Result<(), String> {
     let Ok(metadata) = std::fs::metadata(path) else {
         return Ok(());
