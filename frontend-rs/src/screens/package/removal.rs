@@ -196,16 +196,24 @@ struct RemovalPlan {
     unaccounted: usize,
     /// The edits to make, one per dependent that survives.
     replacements: Vec<Replacement>,
-    /// Every package that goes, in the order the walk found them: the ticked
-    /// dependents and whatever cannot survive without them.
+    /// Every package to remove once the edits are made, in order.
+    ///
+    /// The package itself comes first: an edit only marks what it leaves
+    /// unneeded as orphaned, while a removal deletes at once what nothing
+    /// needs any more. It goes then if every dependent was pointed elsewhere,
+    /// or else with the last removed dependent that needed it. The ticked
+    /// dependents and whatever cannot survive without them follow,
+    /// furthest-out first, since each one is needed until those above it go.
     doomed: Vec<String>,
 }
 
-/// Work out what a removal does.
+/// Work out what removing `pkgbase` does.
 ///
-/// `cascade` is what removing the ticked dependents takes with it, once that
-/// is known; until then only the ticked ones themselves are counted.
+/// `cascade` is what removing the ticked dependents takes with it, in the
+/// order the walk found them, once that is known; until then only the ticked
+/// ones themselves are counted.
 fn removal_plan(
+    pkgbase: &str,
     offers: &[Offer],
     dependents: &[String],
     selected: &[Choice],
@@ -230,7 +238,17 @@ fn removal_plan(
                 })
             })
             .collect(),
-        doomed: cascade.unwrap_or(removing).to_vec(),
+        doomed: std::iter::once(pkgbase)
+            .chain(
+                cascade
+                    .unwrap_or(removing)
+                    .iter()
+                    .rev()
+                    .map(String::as_str)
+                    .filter(|name| *name != pkgbase),
+            )
+            .map(str::to_string)
+            .collect(),
         assignments,
     }
 }
@@ -249,10 +267,9 @@ fn set_member<T: PartialEq>(list: &mut Vec<T>, item: T, member: bool) {
 /// Plain removal cannot: it clears the direct-request flag, which is already
 /// clear, and then keeps the package because its dependents still reach it --
 /// a button that did nothing. What has to happen is that every dependent stops
-/// needing it, and once that is true the collection that runs after each edit
-/// takes the package by itself. So this is a shortcut for editing each
-/// dependent's dependency in turn, not an operation of its own, and it goes
-/// through the same endpoint one Replace button does.
+/// needing it first. So this edits each dependent's dependency in turn,
+/// through the same endpoint one Replace button does, and then removes the
+/// package the plain way, which deletes it once nothing needs it.
 #[component]
 pub(super) fn ReplaceAndRemoveCard(
     pkgbase: String,
@@ -346,7 +363,7 @@ async fn cascade_closure(
     Ok(order)
 }
 
-/// Point every dependent somewhere else, then let the package fall away.
+/// Point every dependent somewhere else, then remove the package.
 #[component]
 fn ReplaceAndRemoveDialog(
     pkgbase: String,
@@ -450,22 +467,25 @@ fn ReplaceAndRemoveDialog(
                         failed.push(format!("{dependent}: {e}"));
                     }
                 }
-                // Furthest-out first: a package still has dependents until the
-                // things above it are gone, and only then does clearing it free
-                // what is underneath.
-                for dependent in plan.doomed.iter().rev() {
+                for doomed in &plan.doomed {
                     step += 1;
-                    progress.set(Some(format!("{step}/{steps} — removing {dependent}")));
-                    if let Err(e) = client.delete_package(dependent).await {
-                        failed.push(format!("{dependent}: {e}"));
+                    progress.set(Some(format!("{step}/{steps} — removing {doomed}")));
+                    // Not found: already deleted, by an earlier removal in
+                    // this flow or by the orphan sweep.
+                    if let Err(e) = client.delete_package(doomed).await
+                        && !aurcache_client::is_not_found(&e)
+                    {
+                        failed.push(format!("{doomed}: {e}"));
                     }
                 }
 
                 busy.set(false);
                 progress.set(None);
                 if failed.is_empty() {
-                    // Nothing needs it any more, so the collection after the
-                    // last edit took it. Its page would now be a 404.
+                    // Its removal, or that of the last dependent removed,
+                    // deleted it, unless an orphan in its grace still needs
+                    // it, which leaves it marked. Either way, nothing is left
+                    // to do on its page.
                     navigator().push(Route::Packages {
                         view: ViewParams::default(),
                         q: String::new(),
@@ -507,6 +527,7 @@ fn ReplaceAndRemoveDialog(
                         loaded.iter().map(|loaded| loaded.dependent.clone()).collect();
                     let total = dependents.len();
                     let plan = removal_plan(
+                        &pkgbase,
                         &offers,
                         &dependents,
                         &selected(),
@@ -1112,7 +1133,7 @@ mod tests {
         let dependents = ["one".to_string(), "two".to_string()];
         let selected = [Choice::Package("some".to_string())];
 
-        let plan = removal_plan(&offers, &dependents, &selected, &[], None);
+        let plan = removal_plan("pkg", &offers, &dependents, &selected, &[], None);
         assert_eq!(plan.unaccounted, 1, "two is served by nothing");
         assert_eq!(
             plan.replacements,
@@ -1122,23 +1143,35 @@ mod tests {
             }]
         );
 
-        let plan = removal_plan(&offers, &dependents, &selected, &dependents, None);
+        let plan = removal_plan("pkg", &offers, &dependents, &selected, &dependents, None);
         assert_eq!(plan.unaccounted, 0);
         assert!(plan.replacements.is_empty(), "{plan:?}");
     }
 
+    /// The package itself is removed once every dependent is pointed
+    /// elsewhere: the edits alone only mark it orphaned.
+    #[test]
+    fn the_package_is_removed_after_the_edits() {
+        let offers = vec![offer(Choice::Package("some".to_string()), &["one"])];
+        let dependents = ["one".to_string()];
+        let selected = [Choice::Package("some".to_string())];
+
+        let plan = removal_plan("pkg", &offers, &dependents, &selected, &[], None);
+        assert_eq!(plan.doomed, ["pkg"]);
+    }
+
     /// What goes is the walk's answer once it is in, and the ticked dependents
-    /// alone until then.
+    /// alone until then; after the package, furthest-out first.
     #[test]
     fn the_cascade_decides_what_goes_once_it_is_known() {
         let removing = ["one".to_string()];
         let walked = ["one".to_string(), "above-one".to_string()];
 
-        let pending = removal_plan(&[], &removing, &[], &removing, None);
-        assert_eq!(pending.doomed, removing);
+        let pending = removal_plan("pkg", &[], &removing, &[], &removing, None);
+        assert_eq!(pending.doomed, ["pkg", "one"]);
 
-        let known = removal_plan(&[], &removing, &[], &removing, Some(&walked));
-        assert_eq!(known.doomed, walked);
+        let known = removal_plan("pkg", &[], &removing, &[], &removing, Some(&walked));
+        assert_eq!(known.doomed, ["pkg", "above-one", "one"]);
     }
 
     /// Toggling keeps the rest in the order they were picked, which is the

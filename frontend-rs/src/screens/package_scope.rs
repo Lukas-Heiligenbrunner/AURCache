@@ -415,6 +415,7 @@ mod tests {
             maintainer: None,
             first_submitted: None,
             last_modified: None,
+            orphaned_at: None,
         }
     }
 

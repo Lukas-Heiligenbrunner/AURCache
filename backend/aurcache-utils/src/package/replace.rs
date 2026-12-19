@@ -5,7 +5,7 @@
 //! which prefer what a package already depends on.
 
 use crate::constraint::satisfies_constraint;
-use crate::package::live_check::live_check;
+use crate::package::live_check::{Collect, live_check};
 use crate::package::source_facts::{SourceFacts, pkg_deps};
 use crate::services::Services;
 use aurcache_activitylog::events::Event;
@@ -402,8 +402,7 @@ pub async fn replace(
     // The dependent's queue entry was made against the edge that just changed,
     // so it may now be wrong in either direction: free to start because what
     // held it up is no longer its dependency, or obliged to wait because the
-    // replacement has not been built yet. Before `live_check`, which may delete
-    // the old dependency and everything that hung off it.
+    // replacement has not been built yet.
     let unblocked =
         crate::worker_complete::resync_pending_builds(&services.db, dependent.id).await?;
     for build in aurcache_db::helpers::builds::build_refs(&services.db, &unblocked).await? {
@@ -414,14 +413,15 @@ pub async fn replace(
 
     // The usual collection, now that the old dependency may be holding nothing
     // up. This is what makes emptying a package's dependents remove it: patch
-    // the last edge away and the package goes with it, without a second
-    // endpoint that knows how to remove packages.
+    // the last edge away and the package goes with it once the orphan grace is
+    // over, without a second endpoint that knows how to remove packages.
     live_check(
         &services.db,
         &services.store,
         &services.repo,
         &[current.id],
         &[],
+        Collect::Delayed,
     )
     .await
     .map_err(ReplaceError::Internal)?;
@@ -491,7 +491,7 @@ mod dependency_tests {
     use super::{
         ReplacementVerdict, candidate_verdict, dependency_edge, provided_names, repoint_edge,
     };
-    use crate::package::live_check::live_check;
+    use crate::package::live_check::{Collect, live_check};
     use crate::repository::Repository;
     use crate::snapshot::SnapshotStore;
     use aurcache_common::build_state::BuildState;
@@ -600,11 +600,12 @@ mod dependency_tests {
     }
 
     /// Repointing the last edge onto something else leaves the old dependency
-    /// holding nothing up, and the collection that follows takes it. This is
-    /// what lets emptying a package's dependents remove it, with no second
-    /// endpoint that knows how to remove packages.
+    /// holding nothing up, and the collection that follows marks it orphaned,
+    /// for the sweep to take. This is what lets emptying a package's
+    /// dependents remove it, with no second endpoint that knows how to remove
+    /// packages.
     #[tokio::test]
-    async fn repointing_the_last_edge_collects_the_old_dependency() {
+    async fn repointing_the_last_edge_orphans_the_old_dependency() {
         let db = aurcache_db::testing::memory_db().await;
         let dependent = package(&db, "dependent", true).await;
         let old = package(&db, "old-provider", false).await;
@@ -616,16 +617,17 @@ mod dependency_tests {
         let checkouts = tempfile::tempdir().unwrap();
         let store = SnapshotStore::with_checkout_root(checkouts.path().to_path_buf());
         let repo = Repository::new(checkouts.path().join("repo"));
-        live_check(&db, &store, &repo, &[old.id], &[])
+        live_check(&db, &store, &repo, &[old.id], &[], Collect::Delayed)
             .await
             .unwrap();
 
+        let old = Packages::find_by_id(old.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("kept for the orphan grace");
         assert!(
-            Packages::find_by_id(old.id)
-                .one(&db)
-                .await
-                .unwrap()
-                .is_none(),
+            old.orphaned_at.is_some(),
             "nothing needs the old dependency any more"
         );
         let remaining = Dependencies::find().all(&db).await.unwrap();
@@ -635,6 +637,35 @@ mod dependency_tests {
             remaining[0].version_constraint, ">=1.0",
             "the constraint travels with the edge"
         );
+    }
+
+    /// An orphan chosen as the replacement is needed again, so the collection
+    /// that follows the repointing takes it back.
+    #[tokio::test]
+    async fn repointing_onto_an_orphan_takes_it_back() {
+        let db = aurcache_db::testing::memory_db().await;
+        let dependent = package(&db, "dependent", true).await;
+        let old = package(&db, "old-provider", false).await;
+        let mut orphan: packages::ActiveModel = package(&db, "kept-provider", false).await.into();
+        orphan.orphaned_at = Set(Some(1000));
+        let orphan = orphan.update(&db).await.unwrap();
+        edge(&db, dependent.id, old.id, "").await;
+
+        let moving = Dependencies::find().one(&db).await.unwrap().unwrap();
+        repoint_edge(&db, moving, orphan.id).await.unwrap();
+        let checkouts = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::with_checkout_root(checkouts.path().to_path_buf());
+        let repo = Repository::new(checkouts.path().join("repo"));
+        live_check(&db, &store, &repo, &[old.id], &[], Collect::Delayed)
+            .await
+            .unwrap();
+
+        let taken_back = Packages::find_by_id(orphan.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(taken_back.orphaned_at, None);
     }
 
     /// A dependent that already depends on the replacement under some other
@@ -685,16 +716,15 @@ mod dependency_tests {
         let checkouts = tempfile::tempdir().unwrap();
         let store = SnapshotStore::with_checkout_root(checkouts.path().to_path_buf());
         let repo = Repository::new(checkouts.path().join("repo"));
-        live_check(&db, &store, &repo, &[old.id], &[])
+        live_check(&db, &store, &repo, &[old.id], &[], Collect::Delayed)
             .await
             .unwrap();
 
-        assert!(
-            Packages::find_by_id(old.id)
-                .one(&db)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        let old = Packages::find_by_id(old.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("still needed");
+        assert_eq!(old.orphaned_at, None);
     }
 }

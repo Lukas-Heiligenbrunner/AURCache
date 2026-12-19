@@ -4,6 +4,7 @@ use crate::package::edges::{Declaration, Dependee, resolve_edges};
 use crate::package::enqueue::trigger_initial_builds;
 use crate::package::error::PackageError;
 use crate::package::metadata::refresh_source_metadata;
+use crate::package::orphans::{self, Graph};
 use crate::package::source_facts::{SourceFacts, pkg_deps, provides_json, split_packages_json};
 use crate::patch::SourcePatch;
 use crate::publish::expected_pkgnames;
@@ -300,11 +301,15 @@ pub async fn package_add(
 }
 
 async fn set_directly_requested(db: &DatabaseConnection, pkgbase: &str) -> anyhow::Result<()> {
-    packages::Entity::update_many()
+    let updated = packages::Entity::update_many()
         .col_expr(packages::Column::DirectlyRequested, Expr::value(true))
         .filter(packages::Column::Name.eq(pkgbase))
         .exec(db)
         .await?;
+    // Found tracked, then deleted by a removal or the orphan sweep.
+    if updated.rows_affected == 0 {
+        bail!("not adding {pkgbase}: it was deleted while the add ran, try again");
+    }
     Ok(())
 }
 
@@ -355,7 +360,19 @@ pub(crate) async fn add_resolved_source(
 ) -> anyhow::Result<AddedSource> {
     let package_spec =
         resolve_srcinfo_to_spec(&services.store, &source_data, patched_files, context).await?;
-    finalize_package_add(services, context, package_spec).await
+    let added = finalize_package_add(services, context, package_spec).await?;
+    // The add may have requested an orphan, or linked one as a dependency.
+    // Best effort, like any work after the add committed: the orphan sweep
+    // takes back the same packages before it deletes anything.
+    let db = &services.db;
+    let taking_back = async { orphans::take_back(db, &Graph::load(db).await?).await };
+    if let Err(e) = taking_back.await {
+        tracing::warn!(
+            "{} was added, but the orphans it needs are still marked: {e:#}",
+            added.pkgbase
+        );
+    }
+    Ok(added)
 }
 
 #[allow(clippy::double_must_use)]
@@ -557,12 +574,17 @@ async fn persist_plan(
     }
 
     for edge in edges {
-        // A dependee that is neither planned nor already present has nothing to
-        // link to; the dependent still builds against the official repos.
+        // Each dependee was planned here or tracked when the plan was made. One
+        // that is gone was deleted since, by a removal or the orphan sweep: the
+        // add fails rather than queue its dependent without it.
         let (Some(dependent_id), Some(dependee_id)) =
             (ids.get(&edge.dependent), ids.get(&edge.dependee))
         else {
-            continue;
+            bail!(
+                "not adding {}: its dependency {} was deleted while the add ran, try again",
+                edge.dependent,
+                edge.dependee
+            );
         };
         aurcache_db::dependencies::ActiveModel {
             dependent_id: Set(*dependent_id),
@@ -576,4 +598,57 @@ async fn persist_plan(
 
     txn.commit().await?;
     Ok(added_order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AddContext, AddPlan, PlannedEdge, PlannedPackage, persist_plan, set_directly_requested,
+    };
+    use aurcache_db::packages::{self, SourceData};
+    use sea_orm::{EntityTrait, PaginatorTrait};
+
+    /// A plan whose tracked dependency was deleted before it is written, as a
+    /// removal or the orphan sweep can do while the add resolves, writes
+    /// nothing rather than a dependent without its dependency.
+    #[tokio::test]
+    async fn a_dependency_deleted_during_the_add_fails_it() {
+        let db = aurcache_db::testing::memory_db().await;
+        let context = AddContext {
+            platforms: "x86_64".parse().unwrap(),
+            build_flags: Default::default(),
+        };
+        let plan = AddPlan {
+            packages: vec![PlannedPackage {
+                pkgbase: "app".to_string(),
+                version: "1.0-1".to_string(),
+                source_data: SourceData::Aur { name: "app".into() },
+                patch: None,
+                split_packages: None,
+                provides: None,
+                directly_requested: true,
+            }],
+            edges: vec![PlannedEdge {
+                dependent: "app".to_string(),
+                dependee: "gone".to_string(),
+                version_constraint: String::new(),
+            }],
+        };
+
+        let failed = persist_plan(&db, &context, plan).await;
+
+        assert!(failed.is_err(), "added app without its dependency");
+        assert_eq!(packages::Entity::find().count(&db).await.unwrap(), 0);
+    }
+
+    /// Requesting a tracked package that was deleted since the add found it
+    /// fails rather than report it tracked.
+    #[tokio::test]
+    async fn requesting_a_deleted_package_fails() {
+        let db = aurcache_db::testing::memory_db().await;
+
+        let failed = set_directly_requested(&db, "gone").await;
+
+        assert!(failed.is_err(), "requested a package that is gone");
+    }
 }

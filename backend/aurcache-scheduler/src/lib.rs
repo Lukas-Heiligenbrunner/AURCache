@@ -3,6 +3,7 @@ pub mod auto_update;
 pub mod lease_reaper;
 pub mod mirrorlist;
 pub mod official_repos;
+pub mod orphans;
 pub mod retired_packages;
 pub mod signing_backfill;
 pub mod signing_expiry;
@@ -34,6 +35,21 @@ pub(crate) fn env_duration(key: aurcache_common::server_env::Var, default: Durat
         },
         Duration::from_secs,
     )
+}
+
+/// The shortest time between two passes of a sweep, so that a short grace
+/// does not have it read everything more than once a minute.
+const MIN_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The longest time between two passes of a sweep: how late anything goes
+/// after its grace runs out.
+const MAX_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The time between two passes of a sweep that deletes what has waited for
+/// `grace`: half of it, so that a short grace is honoured roughly, within
+/// [`MIN_SWEEP_INTERVAL`] and [`MAX_SWEEP_INTERVAL`].
+pub(crate) fn sweep_interval(grace: Duration) -> Duration {
+    (grace / 2).clamp(MIN_SWEEP_INTERVAL, MAX_SWEEP_INTERVAL)
 }
 
 /// Sleep until the schedule's next run, or for `at_most` if that comes first.
@@ -81,4 +97,23 @@ pub(crate) enum Wake {
     /// The schedule has no upcoming occurrence, so there was nothing to sleep
     /// until.
     Exhausted,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sweep_interval_follows_the_grace_within_bounds() {
+        assert_eq!(sweep_interval(Duration::ZERO), MIN_SWEEP_INTERVAL);
+        assert_eq!(sweep_interval(Duration::from_secs(10)), MIN_SWEEP_INTERVAL);
+        assert_eq!(
+            sweep_interval(Duration::from_secs(600)),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            sweep_interval(Duration::from_secs(24 * 60 * 60)),
+            MAX_SWEEP_INTERVAL
+        );
+    }
 }

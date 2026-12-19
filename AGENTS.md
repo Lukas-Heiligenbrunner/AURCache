@@ -328,10 +328,18 @@ defect this frontend has had was of that kind.
 - Removing a package goes through `aurcache_utils::package::delete::package_delete`, never row by row.
   It is the only thing that does the whole job: the `builds`, `files`, `settings`, VCS-source and
   dependency rows, the artifacts and their `repo.db`/`repo.files` entries (through `Repository`), the
-  build logs and the source checkout. It refuses outright while any package outside the set it is given
-  still depends on one of them -- all of that goes together or none of it does -- so collecting a chain
-  or a cycle passes the whole set at once, as `live_check` does. An orphaned `files` row is not a
-  harmless leak: `repo.db` keeps listing its file until a build of that name retires it.
+  build logs and the source checkout. It refuses outright while one of them is directly requested,
+  or any package outside the set it is given still depends on one of them -- all of that goes
+  together or none of it does -- so collecting a chain or a cycle passes the whole set at once, as
+  `live_check` does. An orphaned `files` row is not a harmless leak: `repo.db` keeps listing its
+  file until a build of that name retires it.
+- A graph change (update, edit, replace, restore) only marks the dependencies it leaves unneeded
+  (`packages.orphaned_at`, `live_check` with `Collect::Delayed`); `package::orphans::sweep` deletes
+  them once `ORPHAN_GRACE` has passed. A mark is cleared by one rule, `orphans::take_back`: every
+  marked package that a requested package reaches, which `live_check`, the sweep and the end of an add
+  all apply. Only an explicit removal (`package_remove`, `Collect::Now`) collects at once -- `pkg rm`,
+  and the UI's Replace & remove, which ends with one -- and even it marks what an orphan still needs
+  rather than delete a set that `package_delete` would refuse.
 - Migrations are upstream 0.5.0's seven, then `m20261008_000000_from_0_5`, which takes a 0.5.0
   database to the current schema in one step (it replaced the fork's own chain, which no public
   instance ran). A new migration goes after it. Read and write rows in a migration through explicit

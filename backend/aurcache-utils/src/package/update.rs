@@ -1,6 +1,7 @@
 use crate::package::add::insert_dependency;
 use crate::package::edges::{Declaration, resolve_edges};
 use crate::package::error::PackageError;
+use crate::package::live_check::{Collect, live_check};
 use crate::package::source_facts::{
     SourceFacts, configuration_changed, lock_unchanged, pkg_deps, record_source_names,
 };
@@ -41,16 +42,17 @@ async fn direct_dependees(db: &DatabaseConnection, pkg_id: i32) -> anyhow::Resul
         .await?)
 }
 
-/// Collect what a re-sync of `pkg_id` left unneeded: what its former direct
-/// dependencies reach that no requested package needs, keeping `pkg_id`
+/// Mark what a re-sync of `pkg_id` left unneeded as orphaned: what its former
+/// direct dependencies reach that no requested package needs, keeping `pkg_id`
 /// itself, which is mid-update.
-async fn collect_dropped(services: &Services, pkg_id: i32, former: &[i32]) -> anyhow::Result<()> {
-    crate::package::live_check::live_check(
+async fn mark_dropped(services: &Services, pkg_id: i32, former: &[i32]) -> anyhow::Result<()> {
+    live_check(
         &services.db,
         &services.store,
         &services.repo,
         former,
         &[pkg_id],
+        Collect::Delayed,
     )
     .await
 }
@@ -82,7 +84,7 @@ pub async fn auto_update_enabled(db: &DatabaseConnection) -> anyhow::Result<bool
             .is_some_and(|expr| !aurcache_common::schedule::is_off(expr)))
 }
 
-/// Update every package currently marked as outdated.
+/// Update every package currently marked as outdated, except orphans.
 ///
 /// Only the ones [`auto_updates`] picks are retriggered. Returns the build IDs
 /// enqueued across all updated packages.
@@ -100,8 +102,11 @@ pub async fn auto_update_enabled(db: &DatabaseConnection) -> anyhow::Result<bool
 /// keeps it flagged until the source catches up.
 pub async fn package_update_all_outdated(services: &Services) -> anyhow::Result<Vec<i32>> {
     let db = &services.db;
+    // An orphan is not updated while it waits to be deleted. Once something
+    // needs it again its mark is cleared, and it is updated like any other.
     let pkg_models: Vec<packages::Model> = Packages::find()
         .filter(packages::Column::OutOfDate.eq(true))
+        .filter(packages::Column::OrphanedAt.is_null())
         .order_by_asc(packages::Column::Name)
         .all(db)
         .await?;
@@ -137,9 +142,11 @@ pub async fn package_update_all_outdated(services: &Services) -> anyhow::Result<
     for listed in pkg_models {
         // Read the row again: an edit during the pass would otherwise make
         // the update refuse a row that this pass read minutes ago. A build
-        // published during the pass clears the flag, and the row is skipped.
+        // published during the pass clears the flag, and an update earlier in
+        // the pass can orphan it: either way the row is skipped.
         let fresh = Packages::find_by_id(listed.id)
             .filter(packages::Column::OutOfDate.eq(true))
+            .filter(packages::Column::OrphanedAt.is_null())
             .one(db)
             .await;
         let pkg = match fresh {
@@ -281,7 +288,7 @@ pub async fn package_resync_dependencies(
 
     // The dependency change may have made some previously-required
     // dependency-only packages no longer needed.
-    collect_dropped(services, pkg_model.id, &former).await
+    mark_dropped(services, pkg_model.id, &former).await
 }
 
 /// Recompute and persist a package's dependency edges from its current source,
@@ -356,7 +363,7 @@ async fn package_update_inner(
     let graph = sync_dependency_graph(services, &pkg_model, &deps).await?;
 
     // With the update, it's possible some dependencies are no longer needed.
-    collect_dropped(services, pkg_model.id, &former).await?;
+    mark_dropped(services, pkg_model.id, &former).await?;
     update_unbuilt(services, &graph, trigger, visited, &pkg_model.name).await?;
 
     let queued_commits = resolve_vcs_commits(&sourceinfo, &pkgbuild).await;
@@ -520,7 +527,7 @@ pub(crate) async fn announce_unblocked(services: &Services, ids: &[i32]) {
 
 /// Resolve an edit before committing its configuration, edges and queue state.
 /// Source fetching and dependency insertion happen before the write transaction.
-/// Updating the dependencies that have no build and orphan cleanup are best
+/// Updating the dependencies that have no build and marking orphans are best
 /// effort after commit; they must not report a saved edit as failed.
 pub async fn edit_package(
     services: &Services,
@@ -580,8 +587,8 @@ pub async fn edit_package(
     {
         warn!("package edit saved, but not all of its unbuilt dependencies were queued: {error:#}");
     }
-    if graph_changed && let Err(error) = collect_dropped(services, original.id, &former).await {
-        warn!("package edit saved, but orphan cleanup failed: {error:#}");
+    if graph_changed && let Err(error) = mark_dropped(services, original.id, &former).await {
+        warn!("package edit saved, but what it dropped was not marked orphaned: {error:#}");
     }
     Ok(())
 }
@@ -2254,8 +2261,11 @@ mod tests {
         );
     }
 
+    /// A dependency an update drops is marked orphaned rather than deleted:
+    /// its row and its builds stay, for the sweep to delete once the grace is
+    /// over, so undoing the change finds it still built.
     #[tokio::test]
-    async fn update_removes_orphaned_dependency_package() {
+    async fn update_marks_orphaned_dependency_package() {
         let server = MockServer::start().await;
         let TestClient { client, _repos } =
             client_with_empty_official_repos(format!("{}/rpc/v5", server.uri())).await;
@@ -2265,16 +2275,9 @@ mod tests {
         let aur_root = tempdir().unwrap();
         create_aur_git_repo(aur_root.path(), "parent", "2.0.0", &[]);
 
-        // Insert parent (directly requested, with a successful build)
         let parent = package("parent").insert(&db).await;
-
-        // Insert child (not directly requested)
         let child = package("child").dependency_only().insert(&db).await;
-
-        // Dependency link: parent -> child
         depend(&db, &parent, &child, ">=1.0").await;
-
-        // Successful build record for child
         build(&child).insert(&db).await;
 
         let TestStore { store, _checkouts } = test_store(aur_root.path());
@@ -2287,7 +2290,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Dependency link should be removed
         let dep_count = dependencies::Entity::find()
             .filter(dependencies::Column::DependentId.eq(parent.id))
             .filter(dependencies::Column::DependeeId.eq(child.id))
@@ -2299,26 +2301,164 @@ mod tests {
             "dependency link from parent to child should be removed"
         );
 
-        // Child package should be deleted (no dependents left, not directly requested)
         let child_in_db = packages::Entity::find_by_id(child.id)
             .one(&db)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("an orphan is kept for the grace period");
         assert!(
-            child_in_db.is_none(),
-            "orphaned child package should be removed from the DB"
+            child_in_db.orphaned_at.is_some(),
+            "nothing needs the child any more"
         );
-
-        // Build records for the deleted package should also be gone
         let build_count = builds::Entity::find()
             .filter(builds::Column::PkgId.eq(child.id))
             .count(&db)
             .await
             .unwrap();
-        assert_eq!(
-            build_count, 0,
-            "build records for deleted package should be removed"
-        );
+        assert_eq!(build_count, 1, "the orphan keeps its builds");
+    }
+
+    /// An upstream update that needs an orphan again links the same row and
+    /// clears its mark: undoing the drop costs no rebuild.
+    #[tokio::test]
+    async fn an_update_takes_back_the_orphan_it_needs() {
+        let server = MockServer::start().await;
+        let TestClient { client, _repos } =
+            client_with_empty_official_repos(format!("{}/rpc/v5", server.uri())).await;
+        let db = aurcache_db::testing::memory_db().await;
+
+        // Parent 2.0.0 depends on the child again.
+        let aur_root = tempdir().unwrap();
+        create_aur_git_repo(aur_root.path(), "parent", "2.0.0", &["child"]);
+
+        let parent = package("parent").insert(&db).await;
+        let child = package("child")
+            .dependency_only()
+            .with(|row| row.orphaned_at = Set(Some(1)))
+            .insert(&db)
+            .await;
+        build(&child).insert(&db).await;
+
+        let TestStore { store, _checkouts } = test_store(aur_root.path());
+        package_update(
+            &services(&db, store, client),
+            parent.clone(),
+            Rebuild::Never,
+            BuildTrigger::User,
+        )
+        .await
+        .unwrap();
+
+        let linked = Dependencies::find()
+            .filter(dependencies::Column::DependentId.eq(parent.id))
+            .filter(dependencies::Column::DependeeId.eq(child.id))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(linked, 1, "the update links the orphan's row");
+        let child_in_db = packages::Entity::find_by_id(child.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("the orphan's row");
+        assert_eq!(child_in_db.orphaned_at, None, "it is needed again");
+        let build_count = builds::Entity::find()
+            .filter(builds::Column::PkgId.eq(child.id))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(build_count, 1, "no rebuild for the orphan");
+    }
+
+    /// Auto-update leaves an orphan out of date while it waits to be
+    /// deleted.
+    #[tokio::test]
+    async fn auto_update_skips_orphans() {
+        let server = MockServer::start().await;
+        let TestClient { client, _repos } =
+            client_with_empty_official_repos(format!("{}/rpc/v5", server.uri())).await;
+        let db = aurcache_db::testing::memory_db().await;
+
+        let aur_root = tempdir().unwrap();
+        let mut ids = std::collections::HashMap::new();
+        for (name, orphaned_at) in [("needed", None), ("orphan", Some(1))] {
+            create_aur_git_repo(aur_root.path(), name, "2.0.0", &[]);
+            let pkg = package(name)
+                .dependency_only()
+                .out_of_date()
+                .version("2.0.0-1")
+                .with(|p| p.orphaned_at = Set(orphaned_at))
+                .insert(&db)
+                .await;
+            build(&pkg).version("1.0.0-1").insert(&db).await;
+            ids.insert(name, pkg.id);
+        }
+
+        let TestStore { store, _checkouts } = test_store(aur_root.path());
+        super::package_update_all_outdated(&services(&db, store, client))
+            .await
+            .unwrap();
+
+        let builds_of = |name: &'static str| {
+            let db = db.clone();
+            let id = ids[name];
+            async move {
+                builds::Entity::find()
+                    .filter(builds::Column::PkgId.eq(id))
+                    .count(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(builds_of("needed").await, 2, "an update is queued");
+        assert_eq!(builds_of("orphan").await, 1, "the orphan is left alone");
+    }
+
+    /// An update earlier in the pass that orphans an outdated dependency
+    /// takes it out of the pass: it is not updated while it waits.
+    #[tokio::test]
+    async fn auto_update_skips_what_the_pass_orphaned() {
+        let server = MockServer::start().await;
+        let TestClient { client, _repos } =
+            client_with_empty_official_repos(format!("{}/rpc/v5", server.uri())).await;
+        let db = aurcache_db::testing::memory_db().await;
+
+        // `app` 2.0.0 no longer depends on `zlib`, which the pass reaches later.
+        let aur_root = tempdir().unwrap();
+        create_aur_git_repo(aur_root.path(), "app", "2.0.0", &[]);
+        create_aur_git_repo(aur_root.path(), "zlib", "2.0.0", &[]);
+        let app = package("app")
+            .out_of_date()
+            .version("2.0.0-1")
+            .insert(&db)
+            .await;
+        build(&app).version("1.0.0-1").insert(&db).await;
+        let zlib = package("zlib")
+            .dependency_only()
+            .out_of_date()
+            .version("2.0.0-1")
+            .insert(&db)
+            .await;
+        build(&zlib).version("1.0.0-1").insert(&db).await;
+        depend(&db, &app, &zlib, "").await;
+
+        let TestStore { store, _checkouts } = test_store(aur_root.path());
+        super::package_update_all_outdated(&services(&db, store, client))
+            .await
+            .unwrap();
+
+        let zlib_builds = builds::Entity::find()
+            .filter(builds::Column::PkgId.eq(zlib.id))
+            .count(&db)
+            .await
+            .unwrap();
+        assert_eq!(zlib_builds, 1, "the orphan is left alone");
+        let zlib = packages::Entity::find_by_id(zlib.id)
+            .one(&db)
+            .await
+            .unwrap()
+            .expect("the orphan is kept");
+        assert!(zlib.orphaned_at.is_some());
     }
 
     /// A refresh whose source now builds a name that another package builds

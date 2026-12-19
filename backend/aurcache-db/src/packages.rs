@@ -53,6 +53,10 @@ pub struct Model {
     /// Recorded rather than inferred from absent metadata: metadata now comes
     /// from the source checkout, which an unlisted package still has.
     pub aur_missing: Option<bool>,
+    /// Unix seconds since when no directly requested package has needed this
+    /// dependency-only package. The orphan sweep deletes it once that has
+    /// lasted the grace period; needing it again clears it.
+    pub orphaned_at: Option<i64>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

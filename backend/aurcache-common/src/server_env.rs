@@ -65,6 +65,8 @@ pub const AURCACHE_REPO_NAME: Var = Var("AURCACHE_REPO_NAME");
 /// Set by this project's images: the server runs in a container.
 pub const AURCACHE_CONTAINER_IMAGE: Var = Var("AURCACHE_CONTAINER_IMAGE");
 pub const RETIRED_PACKAGE_GRACE: Var = Var("RETIRED_PACKAGE_GRACE");
+/// How long a dependency that nothing needs any more is kept before deletion.
+pub const ORPHAN_GRACE: Var = Var("ORPHAN_GRACE");
 pub const ACTIVITY_RETENTION: Var = Var("ACTIVITY_RETENTION");
 /// The address the web UI and API listen on.
 pub const AURCACHE_HTTP_LISTEN_ADDRESS: Var = Var("AURCACHE_HTTP_LISTEN_ADDRESS");
@@ -171,6 +173,7 @@ pub const ALL: &[Var] = &[
     AURCACHE_REPO_NAME,
     AURCACHE_CONTAINER_IMAGE,
     RETIRED_PACKAGE_GRACE,
+    ORPHAN_GRACE,
     ACTIVITY_RETENTION,
     AURCACHE_HTTP_LISTEN_ADDRESS,
     AURCACHE_HTTP_PORT,

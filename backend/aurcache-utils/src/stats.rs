@@ -409,9 +409,12 @@ async fn out_of_date_slice(db: &DatabaseConnection) -> anyhow::Result<OutOfDateS
     // on a failed one, so a package whose rebuild attempt just failed can
     // still carry the flag -- that package belongs on the Failed card, whose
     // "View all" this card's link would otherwise fail to reproduce.
+    //
+    // An orphan is left out: nothing updates it while it waits to be deleted.
     let outdated: Vec<SimplePackage> = package_row_select()
         .filter(packages::Column::OutOfDate.eq(true))
         .filter(packages::Column::Status.eq(BuildState::Successful))
+        .filter(packages::Column::OrphanedAt.is_null())
         .order_by(packages::Column::Id, Order::Desc)
         .into_model::<SimplePackage>()
         .all(db)
@@ -891,6 +894,26 @@ mod tests {
         // No workers are registered, so no approved worker can take an
         // x86_64 build — the server names the missing arch.
         assert!(queue.oldest[0].waiting_reason.is_some());
+    }
+
+    /// An outdated orphan is neither rebuilt nor waits for a hand: it waits
+    /// to be deleted.
+    #[tokio::test]
+    async fn out_of_date_leaves_orphans_out() {
+        let db = aurcache_db::testing::memory_db().await;
+        let orphan = insert_package(&db, "orphan", true, false).await;
+        packages::ActiveModel {
+            id: Set(orphan),
+            orphaned_at: Set(Some(now_secs())),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+
+        let slice = out_of_date_slice(&db).await.unwrap();
+        assert!(slice.needs_hand.is_empty());
+        assert_eq!(slice.handled, 0);
     }
 
     #[tokio::test]

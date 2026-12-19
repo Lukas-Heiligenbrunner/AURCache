@@ -11,6 +11,7 @@ use aurcache_scheduler::auto_update::start_auto_update_job;
 use aurcache_scheduler::lease_reaper::start_lease_reaper;
 use aurcache_scheduler::mirrorlist;
 use aurcache_scheduler::official_repos::start_official_repo_refresh;
+use aurcache_scheduler::orphans::start_orphan_sweep;
 use aurcache_scheduler::retired_packages::start_retired_package_sweep;
 use aurcache_scheduler::signing_backfill::start_signing_backfill;
 use aurcache_scheduler::signing_expiry::start_expiry_warning;
@@ -204,6 +205,10 @@ async fn main() {
     // an older repo.db have had time to fetch them.
     let retired_sweep_handle = start_retired_package_sweep(db.clone(), Arc::clone(&repo));
 
+    // Delete the dependencies that a change left unneeded, once they have
+    // stayed so for the orphan grace.
+    let orphan_sweep_handle = start_orphan_sweep(db.clone(), Arc::clone(&store), Arc::clone(&repo));
+
     // Keep the log from growing for ever: it records restarts and failures as
     // well as what people did.
     let activity_retention_handle = start_activity_retention(db.clone());
@@ -229,6 +234,9 @@ async fn main() {
         }
         _ = retired_sweep_handle => {
             warn!("Retired package sweep handle exited");
+        }
+        _ = orphan_sweep_handle => {
+            warn!("Orphan sweep handle exited");
         }
         _ = activity_retention_handle => {
             warn!("Activity log retention handle exited");

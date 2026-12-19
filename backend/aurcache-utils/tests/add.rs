@@ -816,6 +816,119 @@ async fn clearing_nocheck_builds_the_check_dependency() {
     );
 }
 
+/// Turn `--nocheck` on for `tested`, which leaves `test-runner` orphaned.
+async fn set_nocheck(env: &TestEnv, tested: &packages::Model) -> packages::Model {
+    let mut proposed = tested.clone();
+    proposed.build_flags = BuildFlags::new(["--nocheck"]);
+    edit_package(&services(env), tested, &proposed)
+        .await
+        .unwrap();
+    find_package(env, "tested-pkg").await.unwrap()
+}
+
+/// Turning `--nocheck` on and off again is undone without a rebuild: the
+/// check dependency it dropped is kept, marked orphaned, and turning it off
+/// links the same package again and clears the mark.
+#[tokio::test]
+async fn toggling_nocheck_back_takes_the_check_dependency_back() {
+    let env = setup_env().await;
+    serve_tested_pkg(&env).await;
+    let tested = add_tested_pkg(&env, &[]).await;
+    let runner = find_package(&env, "test-runner").await.unwrap();
+    let tested = set_nocheck(&env, &tested).await;
+
+    let orphan = find_package(&env, "test-runner")
+        .await
+        .expect("kept for the orphan grace");
+    assert!(orphan.orphaned_at.is_some());
+
+    let mut proposed = tested.clone();
+    proposed.build_flags = BuildFlags::default();
+    edit_package(&services(&env), &tested, &proposed)
+        .await
+        .unwrap();
+
+    let taken_back = find_package(&env, "test-runner").await.unwrap();
+    assert_eq!(taken_back.id, runner.id, "the same package, not a new one");
+    assert_eq!(taken_back.orphaned_at, None);
+    assert_eq!(
+        build_states(&env, runner.id).await,
+        [BuildState::Enqueued],
+        "no build beyond the one it had"
+    );
+}
+
+/// A new package that needs an orphaned dependency links the one that is
+/// kept, which is then no longer orphaned, and neither is what it needs.
+#[tokio::test]
+async fn an_add_takes_back_an_orphaned_dependency() {
+    let env = setup_env().await;
+    serve_tested_pkg(&env).await;
+    let tested = add_tested_pkg(&env, &[]).await;
+    let runner = find_package(&env, "test-runner").await.unwrap();
+    let runner_dep = aurcache_db::testing::package("runner-dep")
+        .dependency_only()
+        .insert(&env.db)
+        .await;
+    aurcache_db::testing::depend(&env.db, &runner, &runner_dep, "").await;
+    set_nocheck(&env, &tested).await;
+    assert!(
+        find_package(&env, "runner-dep")
+            .await
+            .unwrap()
+            .orphaned_at
+            .is_some()
+    );
+    mock_rpc_info(
+        &env.server,
+        "runner-user",
+        rpc_deps_json("runner-user", "runner-user", &["test-runner"], &[], "1.0.0"),
+    )
+    .await;
+    create_aur_git_repo(
+        env.aur_root.path(),
+        "runner-user",
+        "1.0.0",
+        &["test-runner"],
+    );
+
+    add_pkg_via_rpc(&env, "runner-user").await.unwrap();
+
+    let taken_back = find_package(&env, "test-runner").await.unwrap();
+    assert_eq!(taken_back.id, runner.id, "the same package, not a new one");
+    assert_eq!(taken_back.orphaned_at, None);
+    assert_eq!(build_states(&env, runner.id).await, [BuildState::Enqueued]);
+    let dep = find_package(&env, "runner-dep").await.unwrap();
+    assert_eq!(
+        dep.orphaned_at, None,
+        "what the orphan needs comes back too"
+    );
+}
+
+/// Adding an orphan itself makes it requested, which no orphan is. It is the
+/// same package, so a patch made to its source while it was a dependency is
+/// still applied.
+#[tokio::test]
+async fn requesting_an_orphan_takes_it_back_with_its_patch() {
+    const PATCH: &str = "--- a/PKGBUILD\n+++ b/PKGBUILD\n@@ -1 +1 @@\n-pkgrel=1\n+pkgrel=2\n";
+    let env = setup_env().await;
+    serve_tested_pkg(&env).await;
+    let tested = add_tested_pkg(&env, &[]).await;
+    let runner = find_package(&env, "test-runner").await.unwrap();
+    let mut patched: packages::ActiveModel = runner.clone().into();
+    patched.patch = Set(Some(PATCH.to_string()));
+    patched.update(&env.db).await.unwrap();
+    set_nocheck(&env, &tested).await;
+
+    add_pkg_via_rpc(&env, "test-runner").await.unwrap();
+
+    let requested = find_package(&env, "test-runner").await.unwrap();
+    assert_eq!(requested.id, runner.id, "the same package, not a new one");
+    assert!(requested.directly_requested);
+    assert_eq!(requested.orphaned_at, None);
+    assert_eq!(requested.patch.as_deref(), Some(PATCH));
+}
+
 /// A flag that leaves `check()` as it was changes no dependency, so the edit
 /// needs neither the source nor the AUR.
 #[tokio::test]

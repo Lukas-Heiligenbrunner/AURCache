@@ -190,6 +190,12 @@ pub struct ExtendedPackage {
     /// Unix seconds of its newest commit: when the packaging was last touched,
     /// not when the upstream project last changed.
     pub last_modified: Option<i64>,
+    /// Unix seconds since when no requested package has needed this
+    /// dependency. It is deleted once that has lasted the server's
+    /// `ORPHAN_GRACE`, unless something needs it again first. `None` for an
+    /// unmarked package. A package that something needs again can keep its
+    /// mark until the next sweep clears it.
+    pub orphaned_at: Option<i64>,
 }
 
 /// Request to add several packages in one go.
