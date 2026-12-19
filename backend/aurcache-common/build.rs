@@ -2,14 +2,16 @@
 //!
 //! The version a binary reports is its crate release plus, when the build is
 //! not exactly that release, the commit it came from (see `src/version.rs`).
-//! That decision needs three facts at compile time, resolved here in order:
+//! That decision needs three facts at compile time: the commit, every tag on
+//! it (`AURCACHE_GIT_TAGS`, separated by spaces), and whether the tree was
+//! dirty. They are resolved here in order:
 //!
 //! 1. Explicit overrides, for builds without a checkout. Container images
 //!    exclude `.git` (see `.dockerignore`), so the image builds pass the
 //!    commit in as `LATEST_COMMIT_SHA` — the variable the server's startup
-//!    banner already read — and, for tag builds, the tag as
-//!    `AURCACHE_GIT_TAG`. `AURCACHE_GIT_DIRTY=1` says that tree was dirty;
-//!    when it is unset the checkout is asked instead.
+//!    banner already read — and the tags on it as `AURCACHE_GIT_TAGS`.
+//!    `AURCACHE_GIT_DIRTY=1` says that tree was dirty. Each one that is unset
+//!    or empty is asked of the checkout instead.
 //! 2. The checkout itself, for developer and CI builds.
 //! 3. Nothing, for tarballs without git metadata (crates.io, the tag
 //!    tarballs the AUR packages build from): the reported version is then
@@ -105,7 +107,7 @@ fn git_dirty() -> bool {
 fn main() {
     for var in [
         "LATEST_COMMIT_SHA",
-        "AURCACHE_GIT_TAG",
+        "AURCACHE_GIT_TAGS",
         "AURCACHE_GIT_DIRTY",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
@@ -133,20 +135,28 @@ fn main() {
         watch(&dir.join("logs").join("HEAD"));
         // Repacks move refs around without touching HEAD.
         watch(&dir.join("packed-refs"));
+        // A new tag on HEAD can make this build a release. A directory is
+        // watched for any change in it.
+        let tags = dir.join("refs").join("tags");
+        if tags.is_dir() {
+            println!("cargo:rerun-if-changed={}", tags.display());
+        }
     }
 
     let sha = override_sha()
         .or_else(|| git(&["rev-parse", "--short=12", "HEAD"]))
         .unwrap_or_default();
-    let tag = std::env::var("AURCACHE_GIT_TAG")
+    let tags = std::env::var("AURCACHE_GIT_TAGS")
         .ok()
-        .filter(|tag| !tag.is_empty())
-        .or_else(|| git(&["describe", "--tags", "--exact-match", "HEAD"]))
+        .filter(|tags| !tags.trim().is_empty())
+        .or_else(|| git(&["tag", "--points-at", "HEAD"]))
         .unwrap_or_default();
+    // One line for cargo: git lists one tag per line.
+    let tags = tags.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
     let dirty = override_dirty().unwrap_or_else(git_dirty);
 
     println!("cargo:rustc-env=AURCACHE_GIT_SHA={sha}");
-    println!("cargo:rustc-env=AURCACHE_GIT_TAG={tag}");
+    println!("cargo:rustc-env=AURCACHE_GIT_TAGS={tags}");
     println!(
         "cargo:rustc-env=AURCACHE_GIT_DIRTY={}",
         if dirty { "1" } else { "" }

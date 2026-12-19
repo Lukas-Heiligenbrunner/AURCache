@@ -6,6 +6,7 @@
 //! build resources.
 
 use anyhow::Result;
+use aurcache_common::version::{Component, full_version};
 use aurcache_worker_core::config::CoreConfig;
 use aurcache_worker_core::enroll;
 use aurcache_worker_core::executor::Executor;
@@ -18,7 +19,7 @@ async fn main() -> Result<()> {
     aurcache_worker_core::init_tracing();
 
     let core = CoreConfig::from_env(
-        aurcache_common::version::full_version(env!("CARGO_PKG_VERSION")),
+        full_version(Component::Worker, env!("CARGO_PKG_VERSION")),
         Vec::new(),
     );
     let identity = Identity::load_or_create(&core.data_dir)?;

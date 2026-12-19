@@ -11,9 +11,9 @@
 # run on.
 #
 # What the binaries report as their version (see aurcache-common's build
-# script): the commit, except on release builds, which name the tag instead.
+# script): the commit, except on a build tagged as its release.
 ARG LATEST_COMMIT_SHA=dev
-ARG AURCACHE_GIT_TAG=
+ARG AURCACHE_GIT_TAGS=
 ARG AURCACHE_GIT_DIRTY=
 # Must stay on the same Debian release as the runtime stage below: the default
 # `rust` tag is trixie (glibc 2.41) and produces a binary the bookworm runtime
@@ -23,10 +23,10 @@ ARG AURCACHE_GIT_DIRTY=
 # turn minutes into an hour.
 FROM --platform=linux/amd64 rust:1.100.1-bookworm AS builder
 ARG LATEST_COMMIT_SHA
-ARG AURCACHE_GIT_TAG
+ARG AURCACHE_GIT_TAGS
 ARG AURCACHE_GIT_DIRTY
 ENV LATEST_COMMIT_SHA=${LATEST_COMMIT_SHA} \
-    AURCACHE_GIT_TAG=${AURCACHE_GIT_TAG} \
+    AURCACHE_GIT_TAGS="${AURCACHE_GIT_TAGS}" \
     AURCACHE_GIT_DIRTY=${AURCACHE_GIT_DIRTY}
 
 # The registry and command binaries in a cache mount of their own, and the
