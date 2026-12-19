@@ -32,7 +32,9 @@ prompt in a script.
 its artifacts and their entries in the repository, its build logs and its source
 checkout — together with every dependency of it that no requested package still
 needs. A package that a requested package still depends on, directly or through
-others, stays as a dependency and only stops being requested.
+others, stays as a dependency and only stops being requested. One that only an
+orphaned dependency still waiting out its grace needs is marked as an orphan
+instead, and deleted once its own grace (`ORPHAN_GRACE`) is over.
 
 ### Uploading packages built elsewhere
 

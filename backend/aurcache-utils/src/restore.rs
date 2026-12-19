@@ -346,8 +346,8 @@ async fn package_row(
 /// package names, so a dependency naming one of those will not find it; the
 /// entry says so, because it is the difference between a restore that worked
 /// and one that looks like it did. A failed package also stops the restore from
-/// removing unneeded packages, because its missing edges can make a needed
-/// package seem unneeded.
+/// marking unneeded packages for deletion, because its missing edges can make
+/// a needed package seem unneeded.
 pub async fn apply(
     services: &Services,
     ca_dir: &std::path::Path,
@@ -474,9 +474,9 @@ pub async fn apply(
             }
         };
         restored.push(row.id);
-        // Edges only: removing orphans now would take a dependency-only
-        // package whose dependent this pass has not reached yet -- nothing
-        // points at it until then. They are collected once, below.
+        // Edges only: a dependency-only package whose dependent this pass has
+        // not reached yet seems unneeded until then. What nothing needs is
+        // judged once, below, when every edge is known.
         if let Err(e) = crate::package::update::resync_graph(services, &row).await {
             services.activity.emit(Event::RestorePackageFailed {
                 pkg: pkgbase.as_str().into(),
@@ -497,22 +497,31 @@ pub async fn apply(
         }
     }
 
-    // What the dump carried and nothing now needs, once every edge is known.
-    // Only what this restore wrote is a candidate: a package some concurrent
-    // add has inserted but not linked yet is not the restore's to judge.
+    // What the dump carried and nothing now needs, once every edge is known,
+    // waits out the orphan grace like any other orphan: the dump does not
+    // carry since when it has been one. Only what this restore wrote is a
+    // candidate: a package some concurrent add has inserted but not linked
+    // yet is not the restore's to judge. An orphan that the restore made
+    // needed again is taken back.
     // An unresolved package has no edges, or old ones that can be out of date.
-    // A package that it needs can then seem unneeded, so the restore removes
+    // A package that it needs can then seem unneeded, so the restore marks
     // none.
     if !unresolved.is_empty() {
         tracing::info!(
-            "restore keeps the unneeded packages, because some packages are unresolved: {}",
+            "restore marks none of the unneeded packages, because some packages are unresolved: {}",
             unresolved.len()
         );
-    } else if let Err(e) =
-        crate::package::live_check::live_check(db, &services.store, &services.repo, &restored, &[])
-            .await
+    } else if let Err(e) = crate::package::live_check::live_check(
+        db,
+        &services.store,
+        &services.repo,
+        &restored,
+        &[],
+        crate::package::live_check::Collect::Delayed,
+    )
+    .await
     {
-        tracing::warn!("restore could not remove packages nothing needs: {e:#}");
+        tracing::warn!("restore could not mark the packages nothing needs: {e:#}");
     }
 
     // Builds for everything that has none: what the dump carried, and the
@@ -537,7 +546,7 @@ pub async fn apply(
 /// What an unresolved package means for the rest of the restore, as its
 /// failure report says.
 const KEEPS_UNNEEDED: &str =
-    "The restore does not remove unneeded packages, because this package can need them.";
+    "The restore does not mark unneeded packages for deletion, because this package can need them.";
 
 /// Report that restoring `pkgbase` failed -- the dump as a whole when empty.
 ///

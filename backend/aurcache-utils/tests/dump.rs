@@ -1501,13 +1501,16 @@ fn git_package(dir: &std::path::Path, name: &str, depends: &[&str]) -> GitSource
 /// package has nothing pointing at it. Resyncing one package at a time with an
 /// orphan sweep after each deleted it the moment an earlier package -- by name
 /// order -- was resynced, and the dependent then went looking for it in the
-/// AUR.
+/// AUR. One that nothing needs once every edge is known is kept too, marked
+/// orphaned like any other, and still gets its first build: a package added
+/// later that takes it back would otherwise wait for one that nothing queues.
 #[tokio::test]
 async fn a_dependency_only_package_survives_the_restore() {
     let source = aurcache_db::testing::memory_db().await;
     let sources = tempfile::tempdir().unwrap();
     for (name, requested, depends) in [
         ("aaa", true, &[][..]),
+        ("leftover", false, &[][..]),
         ("mylib", false, &[][..]),
         ("zzz", true, &["mylib"][..]),
     ] {
@@ -1575,6 +1578,84 @@ async fn a_dependency_only_package_survives_the_restore() {
             .any(|edge| edge.dependent_id == id_of("zzz") && edge.dependee_id == id_of("mylib")),
         "zzz does not depend on the restored mylib: {edges:?}"
     );
+    let orphaned_at = |name: &str| {
+        rows.iter()
+            .find(|row| row.name == name)
+            .and_then(|row| row.orphaned_at)
+    };
+    assert_eq!(orphaned_at("mylib"), None);
+    assert!(orphaned_at("leftover").is_some(), "nothing needs leftover");
+    let leftover_builds = aurcache_db::prelude::Builds::find()
+        .all(&target)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|build| build.pkg_id == id_of("leftover"))
+        .count();
+    assert_eq!(leftover_builds, 1);
+}
+
+/// An orphan already here that a restored package needs is taken back: the
+/// restore links it rather than adding it again, and it is no longer marked.
+#[tokio::test]
+async fn a_restore_takes_back_an_existing_orphan() {
+    let source = aurcache_db::testing::memory_db().await;
+    let sources = tempfile::tempdir().unwrap();
+    packages::ActiveModel {
+        name: Set("zzz".to_string()),
+        status: Set(BuildState::Active),
+        out_of_date: Set(false),
+        build_flags: Set(Default::default()),
+        platforms: Set("x86_64".parse().unwrap()),
+        source_data: Set(SourceData::Git {
+            spec: git_package(sources.path(), "zzz", &["mylib"]),
+        }),
+        directly_requested: Set(true),
+        ..Default::default()
+    }
+    .insert(&source)
+    .await
+    .unwrap();
+    let bytes = dump_bytes(&source).await;
+
+    let target = aurcache_db::testing::memory_db().await;
+    let orphan = aurcache_db::testing::package("mylib")
+        .dependency_only()
+        .with(|p| p.orphaned_at = Set(Some(1000)))
+        .insert(&target)
+        .await;
+    let TestClient { client, _repos } = client_with_empty_official_repos().await;
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::channel(1024);
+    aurcache_utils::restore::apply(
+        &Services {
+            db: target.clone(),
+            store: Arc::new(aurcache_utils::snapshot::SnapshotStore::with_checkout_root(
+                tempfile::tempdir().unwrap().keep(),
+            )),
+            client: Arc::new(client),
+            repo: Arc::new(test_repo()),
+            activity: ActivityLog::discarding(),
+        },
+        &tempfile::tempdir().unwrap().keep(),
+        load_dump(&bytes).unwrap(),
+        RestoreOptions::default(),
+        Vec::new(),
+        progress_tx,
+    )
+    .await;
+    while let Ok(entry) = progress_rx.try_recv() {
+        assert!(
+            !matches!(entry.outcome, RestoreOutcome::Failed { .. }),
+            "{entry:?}"
+        );
+    }
+
+    let mylib = Packages::find_by_id(orphan.id)
+        .one(&target)
+        .await
+        .unwrap()
+        .expect("the same package, not a new one");
+    assert_eq!(mylib.orphaned_at, None);
 }
 
 /// What a restore of `app` and of `mylib`, its dependency-only package with a
@@ -1681,7 +1762,7 @@ async fn assert_mylib_kept(restore: &AppRestore, step: &str) {
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(failures["app"].contains(step), "{failures:?}");
     assert!(
-        failures["app"].contains("does not remove unneeded packages"),
+        failures["app"].contains("does not mark unneeded packages"),
         "the failure does not say that the restore kept what it seemed not to need: {failures:?}"
     );
 
@@ -1692,6 +1773,10 @@ async fn assert_mylib_kept(restore: &AppRestore, step: &str) {
         .into_iter()
         .find(|row| row.name == "mylib")
         .expect("the restore removed mylib, which app can need");
+    assert_eq!(
+        mylib.orphaned_at, None,
+        "the restore marked mylib, which app can need"
+    );
     let settings = settings::Entity::find().all(&restore.target).await.unwrap();
     assert!(
         settings.iter().any(|row| row.key == "max_artifact_size"
@@ -1739,22 +1824,23 @@ async fn a_dependency_of_an_unresolvable_package_survives_the_restore() {
     .await;
 }
 
-/// A restore that resolves every package still removes a dependency-only
-/// package that nothing needs.
+/// A restore that resolves every package marks a dependency-only package
+/// that nothing needs, for the sweep to delete once its grace is over.
 #[tokio::test]
-async fn an_unneeded_package_goes_when_every_package_resolves() {
+async fn an_unneeded_package_is_marked_when_every_package_resolves() {
     let sources = tempfile::tempdir().unwrap();
     let app = git_package(&sources.path().join("app"), "app", &[]);
     let restore = restore_app_and_mylib(sources.path(), app).await;
     assert!(restore.failures.is_empty(), "{:?}", restore.failures);
-    let names: Vec<String> = Packages::find()
-        .all(&restore.target)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|row| row.name)
+    let rows = Packages::find().all(&restore.target).await.unwrap();
+    let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["app", "mylib"]);
+    let marked: Vec<&str> = rows
+        .iter()
+        .filter(|row| row.orphaned_at.is_some())
+        .map(|row| row.name.as_str())
         .collect();
-    assert_eq!(names, ["app"]);
+    assert_eq!(marked, ["mylib"]);
 }
 
 /// A clear removes every package first, so a patch here conflicts with

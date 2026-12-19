@@ -6,8 +6,8 @@ use crate::cli::{
     PatchPackageArgs, UpdatePackageArgs, UploadPackageArgs,
 };
 use crate::output::{
-    Progress, bool_label, follow_job, join_or_dash, option_text, print_done_message, print_table,
-    render,
+    Progress, bool_label, follow_job, format_timestamp, join_or_dash, option_text,
+    print_done_message, print_table, render,
 };
 use crate::{config, pacman};
 use anyhow::{Context, Result, anyhow, bail};
@@ -636,6 +636,7 @@ pub(crate) fn print_package(package: &ExtendedPackage) {
 pub(crate) fn print_package_summary(package: &ExtendedPackage) {
     println!("name: {}", package.name);
     println!("directly_requested: {}", package.directly_requested);
+    println!("orphaned_at: {}", format_timestamp(package.orphaned_at));
     println!("status: {}", package.status.label());
     println!("out_of_date: {}", package.out_of_date);
     println!(

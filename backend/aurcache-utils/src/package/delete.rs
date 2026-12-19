@@ -16,23 +16,25 @@ use tracing::warn;
 /// The artifact files themselves are retired, and deleted by the repository
 /// sweep once clients with an older `repo.db` have had time to fetch them.
 ///
-/// **Refused while anything outside `pkg_ids` depends on one of them.** A
-/// package something still needs keeps everything; deciding that it is no
-/// longer needed is [`live_check`](crate::package::live_check::live_check)'s
-/// job, and this is the last line enforcing its answer. Several at once so a
-/// chain or a cycle that is being removed together can be: each member is
+/// **Refused while one of them is directly requested, or anything outside
+/// `pkg_ids` depends on one of them.** A package something still needs keeps
+/// everything; deciding that it is no longer needed is
+/// [`live_check`](crate::package::live_check::live_check)'s job, and this is
+/// the last line enforcing its answer, checked again inside the transaction
+/// for a package that an add requested or linked meanwhile. Several at once so
+/// a chain or a cycle that is being removed together can be: each member is
 /// depended on, but only from inside the set.
 ///
 /// Ids that no longer exist are skipped, so a concurrent removal of the same
-/// package is not an error.
+/// package is not an error. Returns the names of the packages deleted.
 pub async fn package_delete(
     db: &DatabaseConnection,
     store: &SnapshotStore,
     repo: &Repository,
     pkg_ids: &[i32],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<String>> {
     if pkg_ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let mut update = repo.begin(db).await?;
@@ -86,15 +88,29 @@ pub async fn package_delete(
             });
         }
     }
-    Ok(())
+    Ok(doomed.into_iter().map(|pkg| pkg.name).collect())
 }
 
-/// Fail if a package outside `ids` depends on one inside it.
+/// Fail if a package among `ids` is directly requested, or a package outside
+/// `ids` depends on one inside it.
 async fn refuse_if_needed<C: ConnectionTrait>(
     db: &C,
     doomed: &[packages::Model],
     ids: &[i32],
 ) -> anyhow::Result<()> {
+    // Read here rather than from `doomed`: inside the transaction, an add may
+    // have requested one since.
+    let requested: Vec<String> = Packages::find()
+        .filter(packages::Column::Id.is_in(ids.iter().copied()))
+        .filter(packages::Column::DirectlyRequested.eq(true))
+        .select_only()
+        .column(packages::Column::Name)
+        .into_tuple()
+        .all(db)
+        .await?;
+    if !requested.is_empty() {
+        bail!("not deleting {}: directly requested", requested.join(", "));
+    }
     let still_needed: Vec<i32> = Dependencies::find()
         .filter(dependencies::Column::DependeeId.is_in(ids.iter().copied()))
         .filter(dependencies::Column::DependentId.is_not_in(ids.iter().copied()))

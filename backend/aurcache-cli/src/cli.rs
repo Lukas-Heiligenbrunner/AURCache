@@ -560,7 +560,9 @@ pub(crate) enum PackagesCommand {
     /// builds, artifacts and their repository entries, logs, source checkout
     /// -- together with every dependency of it that no requested package still
     /// needs. A package a requested package still depends on, directly or
-    /// through others, is kept as a dependency.
+    /// through others, is kept as a dependency. One that only an orphaned
+    /// dependency in its grace (`ORPHAN_GRACE`) still needs is marked as an
+    /// orphan, and deleted once its own grace is over.
     Rm {
         /// Package names (pkgbase). Accepts several, so the names printed by
         /// `pkg list -q` can be passed straight through.

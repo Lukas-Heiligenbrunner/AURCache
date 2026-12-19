@@ -799,6 +799,7 @@ pub async fn get_package(
         dependencies,
         dependents,
         has_patch,
+        orphaned_at: pkg.orphaned_at,
     };
 
     Ok(Json(ext_pkg))

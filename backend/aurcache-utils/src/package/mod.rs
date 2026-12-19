@@ -9,6 +9,7 @@ pub mod enqueue;
 pub mod error;
 pub mod live_check;
 pub mod metadata;
+pub mod orphans;
 pub mod replace;
 pub(crate) mod source_facts;
 pub mod update;

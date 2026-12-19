@@ -507,6 +507,7 @@ pub(crate) struct NamesRow {
     id: i32,
     pub(crate) name: String,
     split_packages: Option<JsonList>,
+    orphaned_at: Option<i64>,
 }
 
 impl NamesRow {
@@ -515,12 +516,23 @@ impl NamesRow {
     }
 
     /// "'foo' is already built by package 'bar'", for each of `names` that
-    /// this package builds.
+    /// this package builds. For an orphan, it also says when the name is
+    /// freed.
     pub(crate) fn refusals<'a>(&'a self, names: &'a [String]) -> impl Iterator<Item = String> + 'a {
+        let orphan = if self.orphaned_at.is_some() {
+            " (an orphaned dependency, deleted once its grace period is over and no other package needs it)"
+        } else {
+            ""
+        };
         self.names()
             .into_iter()
             .filter(|name| names.contains(name))
-            .map(|name| format!("'{name}' is already built by package '{}'", self.name))
+            .map(move |name| {
+                format!(
+                    "'{name}' is already built by package '{}'{orphan}",
+                    self.name
+                )
+            })
     }
 }
 
@@ -530,6 +542,7 @@ pub(crate) async fn names_rows<C: ConnectionTrait>(db: &C) -> Result<Vec<NamesRo
         .column(packages::Column::Id)
         .column(packages::Column::Name)
         .column(packages::Column::SplitPackages)
+        .column(packages::Column::OrphanedAt)
         .into_model::<NamesRow>()
         .all(db)
         .await
@@ -837,6 +850,29 @@ pub(crate) fn artifact(expected: &[String], filename: &str) -> anyhow::Result<Ar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name that an orphan builds stays taken, and the refusal says when it
+    /// is freed.
+    #[tokio::test]
+    async fn an_orphans_name_is_refused_saying_when_it_is_freed() {
+        let db = aurcache_db::testing::memory_db().await;
+        let orphan = aurcache_db::testing::package("orphan")
+            .dependency_only()
+            .with(|row| row.orphaned_at = sea_orm::Set(Some(1000)))
+            .insert(&db)
+            .await;
+
+        let refused = ensure_names_free(&db, orphan.id + 1, &["orphan".to_string()])
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            refused.to_string(),
+            "'orphan' is already built by package 'orphan' \
+             (an orphaned dependency, deleted once its grace period is over and no other \
+             package needs it)"
+        );
+    }
 
     #[test]
     fn parses_simple_pkg_filename() {

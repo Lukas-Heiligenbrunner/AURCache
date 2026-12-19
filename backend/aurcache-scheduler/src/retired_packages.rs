@@ -18,21 +18,11 @@ use tracing::info;
 /// comfortably longer than any upgrade takes between syncing and downloading.
 const DEFAULT_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The longest the job sleeps between sweeps. A file is deleted at most this
-/// long after its grace runs out.
-const MAX_INTERVAL: Duration = Duration::from_secs(60 * 60);
-
 fn grace() -> Duration {
     crate::env_duration(
         aurcache_common::server_env::RETIRED_PACKAGE_GRACE,
         DEFAULT_GRACE,
     )
-}
-
-/// Sweep often enough that a short grace is honoured roughly, without
-/// reading every platform directory more than once a minute.
-fn interval(grace: Duration) -> Duration {
-    (grace / 2).clamp(Duration::from_secs(60), MAX_INTERVAL)
 }
 
 /// Spawn the sweep loop.
@@ -41,7 +31,7 @@ pub fn start_retired_package_sweep(
     repo: Arc<Repository>,
 ) -> JoinHandle<()> {
     let grace = grace();
-    let interval = interval(grace);
+    let interval = crate::sweep_interval(grace);
     tokio::spawn(async move {
         info!(
             "Retired package sweep started (grace {}s, every {}s)",
@@ -60,16 +50,4 @@ pub fn start_retired_package_sweep(
             }
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_interval_follows_the_grace_within_bounds() {
-        assert_eq!(interval(Duration::from_secs(10)), Duration::from_secs(60));
-        assert_eq!(interval(Duration::from_secs(600)), Duration::from_secs(300));
-        assert_eq!(interval(DEFAULT_GRACE), MAX_INTERVAL);
-    }
 }

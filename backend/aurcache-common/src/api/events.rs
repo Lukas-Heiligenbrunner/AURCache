@@ -207,6 +207,10 @@ events! {
     /// A package was removed, with its builds and artifacts.
     PackageDeleted => ("package.deleted", "Packages", "Package deleted") { pkg: PackageRef },
 
+    /// A pass of the sweep of orphaned dependencies failed before it finished.
+    /// What it had not deleted yet stays until a later pass.
+    OrphanSweepFailed => ("package.orphan_sweep_failed", "Packages", "Orphan sweep failed") { error: String },
+
     // -----------------------------------------------------------------------
     // The server and its fleet
     // -----------------------------------------------------------------------
@@ -858,6 +862,7 @@ impl Event {
             | Self::OfficialReposRefreshFailed { .. }
             | Self::RepoCommitRetried { .. }
             | Self::RepoSweepFailed { .. }
+            | Self::OrphanSweepFailed { .. }
             | Self::RepoSigningIncomplete { .. }
             | Self::RepoKeyExpiring { .. } => Severity::Warning,
             Self::UpdateQueueFailed { .. }
@@ -1350,6 +1355,9 @@ impl Event {
             Self::RepoSweepFailed { error } => vec![text(format!(
                 "the sweep of retired repository files failed: {error}"
             ))],
+            Self::OrphanSweepFailed { error } => vec![text(format!(
+                "the sweep of orphaned dependencies failed: {error}"
+            ))],
             Self::RepoSigned { packages } => vec![text(format!(
                 "signed {packages} package(s) the repository already published"
             ))],
@@ -1668,6 +1676,7 @@ mod tests {
                 files: vec!["hello-1-1.pkg.tar.zst".to_string()],
             },
             Event::RepoSweepFailed { error: error() },
+            Event::OrphanSweepFailed { error: error() },
             Event::RepoSigned { packages: 12 },
             Event::RepoSigningIncomplete { error: error() },
             Event::RepoKeyExpiring {
