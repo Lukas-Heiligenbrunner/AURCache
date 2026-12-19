@@ -8,6 +8,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 
+use aurcache_common::version::{Component, full_version};
 use aurcache_worker::agent;
 use aurcache_worker::build_firewall::ServerHosts;
 use aurcache_worker::config::Config;
@@ -51,7 +52,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let core = CoreConfig::from_env(
-        aurcache_common::version::full_version(env!("CARGO_PKG_VERSION")),
+        full_version(Component::Worker, env!("CARGO_PKG_VERSION")),
         chroot_settings(),
     );
     let cfg = Config::from_env(&core);

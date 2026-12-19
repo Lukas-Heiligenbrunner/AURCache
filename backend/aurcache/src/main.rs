@@ -4,6 +4,7 @@ use aurcache_activitylog::activity_utils as activitylog;
 use aurcache_activitylog::events::Event;
 use aurcache_api::init::{CaDirectory, ServerVersion, init_api, init_repo, init_worker_api};
 use aurcache_api::listen::ListenAddresses;
+use aurcache_common::version::{Component, full_version};
 use aurcache_db::init::init_db;
 use aurcache_deps::AurClient;
 use aurcache_scheduler::activity_retention::start_activity_retention;
@@ -51,7 +52,7 @@ async fn main() {
             tracing::error!("invalid AURCACHE_REPO_NAME: {error}");
             std::process::exit(1);
         });
-    let version = aurcache_common::version::full_version(env!("CARGO_PKG_VERSION"));
+    let version = full_version(Component::Server, env!("CARGO_PKG_VERSION"));
     pre_startup_tasks(&version).expect("could not take over the hybrid image's CA and build logs");
 
     let db = init_db().await.expect("failed to initialize database");

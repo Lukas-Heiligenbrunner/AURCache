@@ -236,18 +236,19 @@ if [[ -n $toolchain_repo_name ]]; then
     build_args+=(--build-arg "AURCACHE_TOOLCHAIN_REPO_NAME=$toolchain_repo_name")
 fi
 # What the image's binaries report as their version. `.git` never reaches the
-# image (see .dockerignore), so the commit, the release tag when this tree is
-# exactly one, and the dirty state go in explicitly rather than being probed
-# inside (see aurcache-common's build script). Outside a checkout there is
-# simply nothing to pass, and the binaries report their bare release.
+# image (see .dockerignore), so the commit, every tag on it, and the dirty
+# state go in explicitly rather than being probed inside (see aurcache-common's
+# build script). Each binary then finds its own component's release tag among
+# the tags. Outside a checkout there is simply nothing to pass, and the
+# binaries report their bare release.
 #
 # Every image but the builder consumes these (the server, the demo worker and
 # the kube worker in their builder stages, the others in their packager stage).
 version_args=()
 if sha=$(git rev-parse HEAD 2>/dev/null); then
     version_args+=(--build-arg "LATEST_COMMIT_SHA=$sha")
-    if git_tag=$(git describe --tags --exact-match HEAD 2>/dev/null); then
-        version_args+=(--build-arg "AURCACHE_GIT_TAG=$git_tag")
+    if git_tags=$(git tag --points-at HEAD 2>/dev/null | paste -sd ' ' -) && [[ -n $git_tags ]]; then
+        version_args+=(--build-arg "AURCACHE_GIT_TAGS=$git_tags")
     fi
     if [[ -n $(git status --porcelain --untracked-files=no 2>/dev/null) ]]; then
         version_args+=(--build-arg "AURCACHE_GIT_DIRTY=1")

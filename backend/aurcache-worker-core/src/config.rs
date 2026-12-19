@@ -245,9 +245,10 @@ impl CoreConfig {
     /// zero-config defaults for everything not explicitly set.
     ///
     /// `version` is what the worker reports, from its binary:
-    /// `full_version(env!("CARGO_PKG_VERSION"))` there. `executor_settings` is
-    /// the executor's own table, declared beside the protocol's: registration
-    /// reports the two as one, and both are resolved here, once.
+    /// `full_version(component, env!("CARGO_PKG_VERSION"))` there.
+    /// `executor_settings` is the executor's own table, declared beside the
+    /// protocol's: registration reports the two as one, and both are resolved
+    /// here, once.
     #[must_use]
     pub fn from_env(version: String, executor_settings: Vec<SettingSpec>) -> Self {
         let arches = env_opt("WORKER_ARCHES")

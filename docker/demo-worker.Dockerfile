@@ -1,9 +1,8 @@
 # syntax=docker/dockerfile:1
 # What the demo worker binary reports as its version (see aurcache-common's
-# build script): the commit, except on release builds, which name the tag
-# instead.
+# build script): the commit, except on a build tagged as its release.
 ARG LATEST_COMMIT_SHA=dev
-ARG AURCACHE_GIT_TAG=
+ARG AURCACHE_GIT_TAGS=
 ARG AURCACHE_GIT_DIRTY=
 # Must stay on the same Debian release as the runtime stage below: the default
 # `rust:1.98.1` tag is trixie (glibc 2.41) and produces a binary the bookworm
@@ -16,10 +15,10 @@ ARG AURCACHE_GIT_DIRTY=
 # would ship a builder-arch binary under a foreign manifest.
 FROM rust:1.100.1-bookworm AS builder
 ARG LATEST_COMMIT_SHA
-ARG AURCACHE_GIT_TAG
+ARG AURCACHE_GIT_TAGS
 ARG AURCACHE_GIT_DIRTY
 ENV LATEST_COMMIT_SHA=${LATEST_COMMIT_SHA} \
-    AURCACHE_GIT_TAG=${AURCACHE_GIT_TAG} \
+    AURCACHE_GIT_TAGS="${AURCACHE_GIT_TAGS}" \
     AURCACHE_GIT_DIRTY=${AURCACHE_GIT_DIRTY}
 
 # The official rust image keeps cargo and the toolchain under /usr/local/cargo,

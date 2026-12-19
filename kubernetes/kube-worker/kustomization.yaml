@@ -20,7 +20,7 @@ resources:
 # The manifest names `git`, built from master and pulled at every start.
 # Unpinned, each build pod pulls the agent anew, so the agent can be newer
 # than the dispatcher until it restarts. Pin it by digest, or later by release
-# (`newTag`, the server's version):
+# (`newTag`, a version of this worker, which is not the server's):
 #
 # images:
 #   - name: ghcr.io/lukas-heiligenbrunner/aurcache-worker-kube

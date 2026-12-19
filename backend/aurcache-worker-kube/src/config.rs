@@ -5,6 +5,7 @@
 
 use crate::settings::{DEFAULT_SCHEDULE_TIMEOUT, keys};
 use anyhow::{Context, Result};
+use aurcache_common::version::{Component, full_version};
 use aurcache_worker_container::ssh::CredentialFiles;
 use aurcache_worker_core::config::{CoreConfig, env_opt};
 use aurcache_worker_core::settings::{DEFAULT_KEYSERVER, WorkerSettings};
@@ -25,7 +26,7 @@ const DEFAULT_PULL_POLICY: &str = "Always";
 #[must_use]
 pub fn core_from_env() -> CoreConfig {
     CoreConfig::from_env(
-        aurcache_common::version::full_version(env!("CARGO_PKG_VERSION")),
+        full_version(Component::WorkerKube, env!("CARGO_PKG_VERSION")),
         crate::settings::kube_settings(),
     )
 }

@@ -36,10 +36,11 @@
 # for why that costs nothing on the other two.
 
 # What the binaries report as their version: the commit they were built from
-# (see aurcache-common's build script). The tag stays empty except for release
-# builds, so ordinary images name their commit instead.
+# (see aurcache-common's build script). The tags on that commit, separated by
+# spaces, make a binary report its bare release when they hold its own
+# component's release tag.
 ARG LATEST_COMMIT_SHA=dev
-ARG AURCACHE_GIT_TAG=
+ARG AURCACHE_GIT_TAGS=
 ARG AURCACHE_GIT_DIRTY=
 
 ########## Stage 1: cross-compile and package ##########
@@ -118,10 +119,10 @@ FROM toolchain-${TARGETARCH}${TARGETVARIANT:+${TARGETVARIANT}} AS packager
 ARG TARGETARCH
 ARG TARGETVARIANT
 ARG LATEST_COMMIT_SHA
-ARG AURCACHE_GIT_TAG
+ARG AURCACHE_GIT_TAGS
 ARG AURCACHE_GIT_DIRTY
 ENV LATEST_COMMIT_SHA=${LATEST_COMMIT_SHA} \
-    AURCACHE_GIT_TAG=${AURCACHE_GIT_TAG} \
+    AURCACHE_GIT_TAGS="${AURCACHE_GIT_TAGS}" \
     AURCACHE_GIT_DIRTY=${AURCACHE_GIT_DIRTY}
 
 # The scripts need no source, so they are copied ahead of the tree and a code

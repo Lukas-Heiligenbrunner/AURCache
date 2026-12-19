@@ -43,3 +43,39 @@ for line in sys.stdin:
     [[ -n $exe ]] || { echo "error: cargo built no executable named $name" >&2; return 1; }
     printf '%s\n' "$exe"
 }
+
+# Print the version of the crate in directory `$1`. The first `version` line of
+# a manifest is the package's, because `[package]` comes first in each of them.
+crate_version() {
+    local version
+    version=$(sed -n '/^version = "/{s/^version = "\(.*\)"$/\1/p;q}' "$1/Cargo.toml")
+    [[ -n $version ]] || { echo "error: no version in $1/Cargo.toml" >&2; return 1; }
+    printf '%s\n' "$version"
+}
+
+# Print the crates under backend/ that carry the version of component `$1`,
+# separated by spaces. The first one is the crate whose version the component
+# reports. Fail for a name that is not a component.
+component_crates() {
+    case $1 in
+        aurcache-server) echo aurcache ;;
+        aurcache-worker) echo aurcache-worker aurcache-worker-demo ;;
+        aurcache-worker-docker | aurcache-worker-kube | aurcache-sandbox | aurcache-cli)
+            echo "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Print the highest X.Y.Z among the release tags `$1-v<X.Y.Z>` on remote `$2`
+# of the checkout at REPO_ROOT, or nothing when it has none.
+newest_release() {
+    git -C "$REPO_ROOT" ls-remote --tags --refs "$2" "refs/tags/$1-v*" |
+        sed -n "s|^[0-9a-f]*\trefs/tags/$1-v\([0-9]*\.[0-9]*\.[0-9]*\)$|\1|p" |
+        sort -V | tail -n1
+}
+
+# Print the error `$*` and exit.
+die() {
+    echo "error: $*" >&2
+    exit 1
+}

@@ -7,6 +7,7 @@
 
 use crate::settings::keys;
 use anyhow::Result;
+use aurcache_common::version::{Component, full_version};
 use aurcache_worker_container::arch::ARCHES;
 use aurcache_worker_container::ssh::CredentialFiles;
 use aurcache_worker_core::config::{CoreConfig, env_opt};
@@ -61,7 +62,7 @@ const DEFAULT_BUILDER_IMAGE: &str = "ghcr.io/lukas-heiligenbrunner/aurcache-buil
 #[must_use]
 pub fn core_from_env() -> CoreConfig {
     let mut core = CoreConfig::from_env(
-        aurcache_common::version::full_version(env!("CARGO_PKG_VERSION")),
+        full_version(Component::WorkerDocker, env!("CARGO_PKG_VERSION")),
         crate::settings::docker_settings(),
     );
     // Every platform unless told otherwise:

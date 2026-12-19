@@ -1,6 +1,6 @@
 # Versioned worker protocol, independently released components
 
-Status: **In progress** (negotiation, docs and the v1 review done; versions for 0.6.0 done; component tags open) · Last updated: 2026-11-13
+Status: **In progress** (negotiation, docs and the v1 review done; versions for 0.6.0 done; component tags in progress) · Last updated: 2026-12-18
 
 Workers and the server talk a numbered protocol, and that number is the only
 thing either side checks. Each component -- server, chroot worker, container
@@ -301,118 +301,160 @@ by what changed for its users: CLI 0.6.1 may require `aurcache-client` 0.7.
 | `aurcache-worker-docker` | `aurcache-worker-docker` | -- |
 | `aurcache-sandbox` | `aurcache-sandbox` | -- |
 | `aurcache-cli` | `aurcache-cli` | -- |
+| -- (`aurcache-worker-kube`) | `aurcache-worker-kube` | `aurcache-worker-kube` |
 
-All five start at `0.6.0`, the version the server, the AUR packages and the
-`v0.6.0` tag are already at. From there each moves on its own: a worker fix
-releases the worker alone. Versions may keep matching when components are
-released together, but no workspace-wide version enforces that.
+The five components with an AUR package start at `0.6.0`, the version the
+server, the AUR packages and the `v0.6.0` tag are already at. The Kubernetes
+worker is at `0.1.0`, so its first release is above it. A release is
+always above the version of the component's crate. From there each moves
+on its own: a worker fix releases the worker alone. Versions may keep
+matching when components are released together, but no workspace-wide
+version enforces that.
 
 `aurcache-worker-core` stops reporting a version of its own. The binary passes
-in its own `full_version(env!("CARGO_PKG_VERSION"))`: through the worker
-config for `aurcache-worker` and `-worker-docker`, and likewise for the demo
-worker. The value reaches `RegisterRequest` and `Heartbeat` from there.
+in its own `full_version(component, env!("CARGO_PKG_VERSION"))`: through the
+worker config for `aurcache-worker` and `-worker-docker`, and likewise for the
+demo worker. The value reaches `RegisterRequest` and `Heartbeat` from there.
 
 ### Tags
 
-A release is tagged `<package>-v<version>`, for example
-`aurcache-worker-v0.6.1` or `aurcache-server-v0.7.0`. Several components can
-be tagged on the same commit. The existing `v0.6.0` and older tags stay as
-they are, as history.
+A release is tagged `<component>-v<version>`, for example
+`aurcache-worker-v0.6.1` or `aurcache-server-v0.7.0`. The component is the
+first column of the table above. The Kubernetes worker has no AUR package,
+so its component is named after its crate and image, `aurcache-worker-kube`.
+Several components can be tagged on the same commit. The existing `v0.6.0`
+and older tags stay as they are, as history, and no longer start a
+workflow.
 
-`assemble_version` currently treats any `v*` tag on the build commit as "this
-is a release". It changes to "a tag naming *this* component at *this*
-version". The build script collects every tag pointing at `HEAD` into
-`AURCACHE_GIT_TAGS`; image builds pass the one tag they were triggered by, as
-they do today. A server built from a commit tagged only
+A binary reports a bare release only when its own component's tag, at its
+own version, is on the commit that it was built from:
+`full_version(component, env!("CARGO_PKG_VERSION"))`, with the component
+spelled as in its tags. The build script collects every tag on `HEAD` into
+`AURCACHE_GIT_TAGS`, separated by spaces, and image builds pass every tag on
+the commit that they build from. A server built from a commit tagged only
 `aurcache-worker-v0.6.1` then reports `0.6.0+g<sha>`, which is accurate: it
-is not the `0.6.0` release. Tarball builds (the AUR) carry no git
+is not the `0.6.0` release. Tarball builds (the AUR, crates.io) carry no git
 information and report the bare version, as before.
 
 ### Packaging
 
 Each PKGBUILD downloads its own tag:
 `$url/archive/refs/tags/$pkgname-v$pkgver.tar.gz`. A worker release touches
-only `packaging/aurcache-worker`, so the other packages see no update.
+only `packaging/aurcache-worker`, so the other packages see no update. The
+first per-component release of each package makes that switch.
 
 The sandbox is an interface of its own: the server and the workers execute
 it with arguments and read what it prints. Within a major version that
 interface only grows, and the packages that use it declare
-`depends=('aurcache-sandbox>=X.Y')`.
+`depends=('aurcache-sandbox>=X.Y.Z')` rather than the exact version. The
+maintainer raises that bound by hand when a package needs a newer sandbox.
+
+The server's PKGBUILD pins the sandbox to its own version today
+(`"aurcache-sandbox=$pkgver"`). Before any per-component release of the
+sandbox or the server, the maintainer replaces that pin by hand, in a commit
+on the AUR's `aurcache-server`: `'aurcache-sandbox>=0.6.0'`, a new comment
+above `depends`, a `pkgrel` bump and a regenerated `.SRCINFO`. A pull request
+then points the gitlink at that commit. This change goes to the AUR first,
+like any PKGBUILD change that a release needs, because `release-aur.sh`
+changes only the version and the source. The script refuses a package that
+pins the sandbox, and the sandbox while the AUR's server pins it. The image
+builds use the PKGBUILDs at master's gitlinks, so the server's gitlink pull
+request merges before the sandbox's, and a pull request that raises a
+package's sandbox bound merges after the sandbox's.
 
 ### Images and workflows
 
 | Tag pattern | Builds |
 |---|---|
-| `aurcache-server-v*` | `aurcache-server` (`docker-build.yml`); `aurcache` hybrid (it bundles the server) |
+| `aurcache-server-v*` | `aurcache-server` (`docker-build.yml`); `aurcache` hybrid |
 | `aurcache-worker-v*` | `aurcache-worker`; `aurcache-demo-worker` |
-| `aurcache-worker-docker-v*` | `aurcache` hybrid (it bundles the container worker); `aurcache-builder-v2` |
-| `aurcache-cli-v*` | static `aurcli` archives on the tag's GitHub release (`release-binaries.yml`); no image |
+| `aurcache-worker-kube-v*` | `aurcache-worker-kube` |
+| `aurcache-worker-docker-v*`, `aurcache-sandbox-v*`, `aurcache-cli-v*` | no image; the CLI's tag builds the static `aurcli` archives (`release-binaries.yml`) |
 
-Each image is tagged with its component's version and `latest`.
-`docker-worker-publish.yml` splits into one job per image, each filtered on
-its tag pattern. The rule that every image comes from one commit goes away,
-because the protocol check replaces it. Until that split, both image
-workflows build on every tag except `aurcache-cli-v*`, which they exclude.
+Each image is tagged with its component's bare version, such as `0.7.0`.
+The newest release of the component also gets `latest`, so a fix to an
+older line does not move `latest` back. Releases up to 0.6.0 used the name
+of their git tag, such as `v0.6.0`. The demo worker is released with the
+chroot worker, at the chroot worker's version.
+The hybrid image follows the server's releases, at the server's version. It
+bundles the container worker from the same commit, so a fix to the
+container worker reaches it with the next server release. When one commit
+carries the tags of both, each of its binaries reports its release.
+`docker-worker-publish.yml` keeps one job. Its first step maps the ref to
+the component to build and the image tags (`scripts/image-tags.sh`, which
+`docker-build.yml` uses too). On `master`, the worker and the hybrid image
+build in one call, so their shared packager stage builds once. The rule that every image
+comes from one commit goes away, because the protocol check replaces it.
 
-`latest` is a release's, and the weekly cron that refreshes Arch images
-rebuilds the default branch as `git` only, so nothing unreleased reaches a
-deployment that pulls `latest`. Released images are not rebuilt on a fresh
-base between releases. The exception is `aurcache-builder-v2`, a build
-environment rather than a component: every build of it is `latest`, and
-its interface to the worker (the `ab` user, its sudo rules, `/build`, an
-entrypoint that runs its arguments) only grows. The older `aurcache-builder`
+Two releases of one component that are pushed minutes apart build in
+parallel, and the run that finishes last sets `latest`. When that is the
+older release, re-run the run of the newest release.
+
+A release image is built at its tag, from the PKGBUILDs at that commit's
+gitlinks. Its pacman packages thus carry the previous `pkgver`-`pkgrel`
+until the gitlink pull request of `release-aur.sh` lands. Only the binaries
+report the new version.
+
+`latest` is a release's, and a push to `master` and the weekly cron that
+refreshes Arch images build the default branch as `git` only. An image that
+bundles another component, such as the sandbox in every image or the
+container worker in the hybrid one, takes it from the release commit, which
+can be newer than that component's last release. A release tag publishes
+only when it is pushed, and a manual dispatch publishes only from `master`.
+Released images are not rebuilt on a fresh base between releases. The
+exception is `aurcache-builder-v2`, a build environment rather than a
+component. It holds no AURCache binary, so only `master` builds it, and
+every build of it is `latest` too. Its interface to the worker (the `ab`
+user, its sudo rules, `/build`, an entrypoint that runs its arguments) only
+grows. The older `aurcache-builder`
 is 0.5.0's and is no longer published; 0.5.0 runs paru in it, which v2 does
 not ship.
 
-The hybrid image bundles two components, so its tag follows the server's
-version. A container-worker-only release rebuilds it under the same tag.
-
 ### Releasing
 
-`scripts/release.sh <package> <version>` bumps that crate's `version`,
-refreshes `Cargo.lock`, commits, then tags `<package>-v<version>` and pushes
-the tag. CI does the rest. When `aurcache-common` or `aurcache-client`
-changed since they were last published, a CLI release also publishes both at
-their next breaking version: it bumps their two `version` lines and the two
-requirements on them in `[workspace.dependencies]`.
+Two scripts, both run by a maintainer on their own machine:
 
-- **Images:** built by the workflows above.
-- **CLI binaries:** an `aurcache-cli-v*` tag runs `release-binaries.yml`,
-  which builds static `aurcli` archives and attaches them to the tag's GitHub
-  release, creating it if needed (never marked latest).
-- **AUR:** a workflow on the same tag patterns runs in an `archlinux`
-  container and does the following:
-  1. Work out the package and version from the tag.
-  2. In `packaging/<package>`, set `pkgver`, reset `pkgrel`, run `updpkgsums`
-     and `makepkg --printsrcinfo > .SRCINFO`.
-  3. Build the package with `makepkg`, so a broken PKGBUILD never reaches the
-     AUR.
-  4. Commit and push to `ssh://aur@aur.archlinux.org/<package>.git`.
-  5. Commit the new gitlink back to `master`, or open a PR for it if branch
-     protection refuses the push.
+1. `scripts/release.sh <component> <version> [<component> <version>...]`
+   bumps the crates' `version` (two crates for the chroot worker, which
+   carries the demo worker along), refreshes `Cargo.lock`, makes one commit
+   on an up-to-date `master`, tags it `<component>-v<version>` for each
+   component, and pushes the commit and the tags. GitHub starts no workflow
+   for the tags of a push that carries more than three tags, so the script
+   pushes `master` with at most three tags in one atomic push, then the
+   other tags three at a time. `--no-push` stops after the local commit and
+   tags. The repository's ruleset allows a direct push to `master`; it
+   refuses only deletion and force-pushes. CI then builds the images and the CLI
+   archives. With the CLI, when `aurcache-common` or `aurcache-client`
+   changed since their last release, the same commit bumps both to their
+   next breaking version, and their two requirements in
+   `[workspace.dependencies]`, and refreshes `frontend-rs/Cargo.lock` too.
+   The script checks the changed ones and the CLI with
+   `cargo publish --dry-run` before the push, and publishes them, in
+   dependency order, after the tag is pushed.
+2. `scripts/release-aur.sh <component>`, once the tag exists, because the
+   tarball that the PKGBUILD downloads only exists from then:
+   1. in `packaging/<component>`, set `pkgver` from the tag, reset `pkgrel`,
+      point `source` at the component tag, run `updpkgsums` and
+      `makepkg --printsrcinfo > .SRCINFO`;
+   2. build the package in a clean chroot, so a broken PKGBUILD never
+      reaches the AUR. The chroot has only Arch's repositories, so for a
+      package that depends on the sandbox, the script first builds the
+      sandbox from the AUR's PKGBUILD and installs it in the chroot;
+   3. commit and push to the AUR;
+   4. commit the new gitlink on a branch and open a pull request for it.
 
-  This has to happen after the tag, because the tarball the PKGBUILD downloads
-  only exists once the tag does. So the gitlink update is a follow-up commit,
-  never part of the release commit.
+   The script refuses to start while the package repository has changes
+   that are not committed, or commits that the AUR does not have, and it
+   prints the command that discards them. A rerun finishes a run that
+   stopped after the push: when the AUR already has the release, it does
+   only the steps of the pull request that are left.
 
-The PKGBUILDs carry a real checksum of the tag tarball, as the AUR guidelines
-expect for non-VCS sources, so a bump is `pkgver`, the checksum and
-`.SRCINFO`. `updpkgsums` does the checksum, so in CI it costs nothing.
-
-**The AUR key.** AUR SSH keys are per account, not per package, so the
-key in CI can push to every package that account maintains. It is a dedicated
-key, added to the account for this alone so it can be revoked on its own. It
-lives in a GitHub environment (`aur`) whose required reviewer is the AUR
-maintainer, so a tag pushed by anyone else waits for their approval before
-anything reaches the AUR.
-
-**One-time switch.** The PKGBUILDs still name the fork
-(`url="https://github.com/gyscos/AURCache"`) and download `v$pkgver` tags.
-The switch happens after the upstream merge, and the PKGBUILDs need a tag in
-this repository to point at. Upstream's newest tag is `v0.5.0`. Either push
-the fork's `v0.6.0` tag here (its commit is in the merged history) and change
-only `url` and the checksum, or make the switch the first per-component
-release.
+Both stay out of CI because CI holds no credentials for them. Pushing to
+the AUR takes the maintainer's AUR SSH key, which is per account, not per
+package, and publishing a crate takes their crates.io token. The repository
+has no secret for either, and adding one needs an administrator. The
+PKGBUILDs carry a real checksum of the tag tarball, as the AUR guidelines
+expect for non-VCS sources.
 
 ## 4. The CLI and the REST API
 
@@ -444,10 +486,9 @@ one is cut:
    `v0.6.0` as before: all five components release together, so the plain tag
    still says the right thing. `assemble_version` matching component tags
    comes with item 4.
-4. Tags, PKGBUILD sources, split image workflows, `release.sh` and the AUR
-   workflow, with its environment and key. Due with the first release of one
-   component alone. The upstream maintainer has to agree to the tag scheme,
-   and possibly create the environment.
+4. Tags: `assemble_version` matching component tags, per-component image
+   builds, `release.sh` and `release-aur.sh`. The PKGBUILD sources switch
+   with each package's first per-component release.
 
 ## Open questions
 
