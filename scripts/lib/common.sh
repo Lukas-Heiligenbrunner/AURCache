@@ -74,6 +74,37 @@ newest_release() {
         sort -V | tail -n1
 }
 
+# The GitHub repository that releases are tagged in and pull requests go to.
+UPSTREAM_REPO=Lukas-Heiligenbrunner/AURCache
+
+# Print the name of the remote of the checkout at REPO_ROOT that points at
+# UPSTREAM_REPO, over HTTPS or SSH, for fetches and pushes. GitHub compares
+# owner and repository names without case. The fetch URL counts as it is
+# configured. The push URL counts as git expands it, after any `insteadOf`
+# or `pushInsteadOf` rule, because the release goes there.
+upstream_remote() {
+    local remote url push_urls
+    local pattern="(^|[@/])github\.com[:/]${UPSTREAM_REPO,,}(\.git)?/?$"
+    for remote in $(git -C "$REPO_ROOT" remote); do
+        url=$(git -C "$REPO_ROOT" config --get "remote.$remote.url") || continue
+        [[ ${url,,} =~ $pattern ]] || continue
+        push_urls=$(git -C "$REPO_ROOT" remote get-url --push --all "$remote") || continue
+        # A remote can push to several URLs: each of them must be upstream.
+        grep -qviE -- "$pattern" <<<"$push_urls" && continue
+        printf '%s\n' "$remote"
+        return 0
+    done
+    echo "error: no git remote fetches from and pushes to github.com/$UPSTREAM_REPO" >&2
+    return 1
+}
+
+# Ask the question `$1` and succeed only when the answer is yes.
+confirm() {
+    local answer
+    read -r -p "$1 [y/N] " answer
+    [[ $answer == [yY] || $answer == [yY][eE][sS] ]]
+}
+
 # Print the error `$*` and exit.
 die() {
     echo "error: $*" >&2
