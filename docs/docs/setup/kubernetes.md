@@ -66,11 +66,13 @@ in the pods' status:
 kubectl -n aurcache get pods -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.image} {.imageID}{"\n"}{end}{end}' | sort -u
 ```
 
-Once a release after 0.6.0 is out, pin it the same way, with `newTag`. Pick
-one at least as new as the `git` image the server last ran, which
-`/api/version` names (`0.6.0+g<commit>`): an older release finds migrations in
-its database that it does not have, and does not start. Do not move these
-manifests to `latest` or `0.6.0` in the meantime.
+Once a release after 0.6.0 is out, pin it the same way, with `newTag`. Each
+image takes a release of its own component, so the server's and the workers'
+versions can differ. For the server, pick one at least as new as the `git`
+image the server last ran, which `/api/version` names (`0.6.0+g<commit>`): an
+older release finds migrations in its database that it does not have, and
+does not start. Do not move these manifests to `latest` or `0.6.0` in the
+meantime.
 
 ## What the cluster needs
 

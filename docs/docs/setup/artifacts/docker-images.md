@@ -15,10 +15,19 @@ sidebar_position: 1
 | `aurcache-builder-v2` | Spawned per build by the Docker worker, which the hybrid image runs. |
 | `aurcache-builder` | The image AURCache 0.5.0 builds in. No longer published; 0.5.0 keeps pulling the last one. |
 
-Each is published as `:<version>` and `:latest` for a release tag, and as
-`:git` for the current master branch, which is also rebuilt weekly.
-`aurcache-builder-v2:latest` is the newest build of either, so a worker
-from master finds one before the first release that ships it.
+Each is published as `:<version>` when its component is released, with
+`:latest` for the newest release, and as `:git` for the current master
+branch, which is also rebuilt weekly. The version is bare, such as `:0.7.0`.
+Releases up to 0.6.0 carry the name of their git tag instead, such as
+`:v0.6.0`.
+`aurcache-builder-v2` holds no AURCache binary and has no releases: every
+build from master is both `:git` and `:latest`.
+
+The components have versions of their own. A release of `aurcache-worker`
+publishes only that image and the demo worker, at its version. The hybrid
+`aurcache` image follows the server's releases, at the server's version. It
+bundles the Docker worker from the same commit, so a fix to that worker
+reaches the hybrid image with the next server release.
 
 The worker image is multi-arch: the same tag serves `linux/amd64`,
 `linux/arm64` and `linux/arm/v7`, and a foreign-architecture worker is the same

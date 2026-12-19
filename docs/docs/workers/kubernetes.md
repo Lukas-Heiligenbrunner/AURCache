@@ -106,10 +106,12 @@ image must set `WORKER_KUBE_AGENT_IMAGE` too.
 Unpinned, each build pod pulls the agent anew, so the agent can be newer than
 the dispatcher until it restarts: pin by digest in
 `kubernetes/kube-worker/kustomization.yaml` (`images:` is there, commented),
-and a release the same way once one exists, the same version as the server's;
-[Image versions](../setup/kubernetes.md#image-versions) has the reasons and the
-commands. Until the dispatcher restarts, a change that breaks how the two
-talk interrupts every build, which is queued again while it has attempts left.
+or by release once one exists. The worker's versions are its own, not the
+server's: a release works with any server that speaks one of its worker
+protocols. [Image versions](../setup/kubernetes.md#image-versions) has the
+reasons and the commands. Until the dispatcher restarts, a change that breaks
+how the two talk interrupts every build, which is queued again while it has
+attempts left.
 
 ### Approving
 

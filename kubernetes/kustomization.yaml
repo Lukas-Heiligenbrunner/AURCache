@@ -85,10 +85,11 @@ components:
 #   - name: ghcr.io/lukas-heiligenbrunner/aurcache-worker
 #     digest: sha256:<digest>
 #
-# Later, pin a release the same way with `newTag: "<version>"`, for server and
-# workers alike -- but only a release at least as new as the `git` image the
-# server last ran, which /api/version names. An older one finds migrations in
-# its database it does not have, and refuses to start.
+# Later, pin each image to a release the same way, with `newTag: "<version>"`.
+# Each component has its own version, so the server's and the workers' can
+# differ. Pin the server only to a release at least as new as the `git` image
+# that it last ran, which /api/version names. An older one finds migrations in
+# its database that it does not have, and refuses to start.
 
 # Automatic approval of workers (optional). The server approves a new worker
 # that presents the same token; without the Secret nothing is approved until
