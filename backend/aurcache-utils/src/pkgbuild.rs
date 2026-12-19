@@ -198,17 +198,35 @@ const PRIVATE_PATHS: [&str; 1] = ["/etc/aurcache"];
 /// beside them is public, and the parse is not kept from what anyone can
 /// download.
 fn private_state() -> Vec<PathBuf> {
+    let ca_dir = aurcache_common::fs::ca_dir();
+    let signing = aurcache_signing::KeyConfig::from_env(&ca_dir);
     let mut paths = vec![
         // SQLite's directory; see `aurcache_db::init_db`.
         PathBuf::from("./db"),
-        aurcache_common::fs::ca_dir(),
+        ca_dir,
         aurcache_common::fs::build_log_root(),
         // Every package's checkout, private sources included.
         crate::snapshot::default_checkout_root(),
     ];
     // The key for cloning private sources, wherever it is kept.
     paths.extend(crate::ssh::private_paths());
+    paths.extend(signing_files(signing));
     paths
+}
+
+/// The signing key file that the operator supplies, and the passphrase file.
+/// The server's own key is in the CA directory, which is private already. An
+/// empty path is left out: joined to the working directory, it would make the
+/// whole directory private.
+fn signing_files(config: aurcache_signing::KeyConfig) -> impl Iterator<Item = PathBuf> {
+    let supplied_key = match config.key {
+        aurcache_signing::KeyFile::Supplied(path) => Some(path),
+        aurcache_signing::KeyFile::Own(_) => None,
+    };
+    supplied_key
+        .into_iter()
+        .chain(config.passphrase_file)
+        .filter(|path| !path.as_os_str().is_empty())
 }
 
 impl Bridge {
@@ -538,6 +556,36 @@ pub(crate) mod tests {
             missing.is_empty(),
             "not closed by private-state.sh: {missing:?}"
         );
+    }
+
+    /// A signing key that the operator supplies is private, and so is its
+    /// passphrase file. An empty value names nothing.
+    #[test]
+    fn a_supplied_signing_key_is_private() {
+        let supplied = aurcache_signing::KeyConfig {
+            key: aurcache_signing::KeyFile::Supplied(PathBuf::from("/run/secrets/signing_key")),
+            passphrase_file: Some(PathBuf::from("/run/secrets/signing_passphrase")),
+        };
+        assert_eq!(
+            signing_files(supplied).collect::<Vec<_>>(),
+            [
+                PathBuf::from("/run/secrets/signing_key"),
+                PathBuf::from("/run/secrets/signing_passphrase"),
+            ]
+        );
+
+        // The server's own key is in the CA directory, which is private.
+        let own = aurcache_signing::KeyConfig {
+            key: aurcache_signing::KeyFile::Own(PathBuf::from("data/ca/signing-key.asc")),
+            passphrase_file: None,
+        };
+        assert_eq!(signing_files(own).count(), 0);
+
+        let empty = aurcache_signing::KeyConfig {
+            key: aurcache_signing::KeyFile::Supplied(PathBuf::new()),
+            passphrase_file: Some(PathBuf::new()),
+        };
+        assert_eq!(signing_files(empty).count(), 0);
     }
 
     fn sh(script: &str) -> Command {

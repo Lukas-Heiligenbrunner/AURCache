@@ -261,6 +261,12 @@ elsewhere with `AURCACHE_SIGNING_KEY_FILE`.
   from whoever does not also have the passphrase file. It cannot protect the
   key from someone who can read both, which the server has to do to sign at
   all.
+- A supplied key file and the passphrase file are private: a
+  [PKGBUILD parse](./package-parsing.md) cannot read them. In the images, the
+  sandbox refuses every parse while one of them is open to other users. Keep
+  both `0600` or `0400`. For a Docker secret, set the mode on the host file:
+  Docker Compose ignores a secret's `mode` outside Swarm. For a Kubernetes
+  secret, set `defaultMode: 0400`.
 - A [dump taken with secrets](../cli/maintenance.md) carries the key file as
   stored — locked if it is, never with its passphrase — and a restore that
   takes secrets puts it in place, keeping the old file beside it. The server

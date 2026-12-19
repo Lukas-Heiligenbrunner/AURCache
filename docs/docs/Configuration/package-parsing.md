@@ -16,8 +16,9 @@ A parse:
 
 - reads its PKGBUILD, and cannot read the server's state: the database, the
   worker CA, build logs, the source cache (other packages' checkouts, private
-  ones included), or `/etc/aurcache`, where `server.env` keeps the database
-  password and the OAuth secret;
+  ones included), `/etc/aurcache`, where `server.env` keeps the database
+  password and the OAuth secret, or a signing key file and passphrase file
+  that the operator supplies;
 - cannot write the server's files;
 - cannot signal or inspect the processes around it;
 - sees none of the server's environment;
@@ -35,7 +36,11 @@ How that is enforced depends on the install, and only the sandbox knows:
   any kernel. The server's state directories must be closed to other users and
   not owned by `aurcache-parse`; the images set this at every start, and the
   sandbox checks it before every parse, refusing with the directory and its
-  mode if one is not. Where the kernel has Landlock (check
+  mode if one is not. A signing key file that `AURCACHE_SIGNING_KEY_FILE`
+  supplies and the file that `AURCACHE_SIGNING_KEY_PASSPHRASE_FILE` names are
+  private too. The images do not change their modes, and the sandbox refuses
+  every parse while one is open to other users. Keep them `0600` or `0400`.
+  Where the kernel has Landlock (check
   `/sys/kernel/security/lsm`), it is layered on top: the parse then writes
   nothing at all and cannot open a TCP connection.
 - **A native install** runs the server unprivileged, so Landlock is all there
