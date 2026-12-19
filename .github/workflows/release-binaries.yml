@@ -125,7 +125,7 @@ jobs:
         if: runner.os == 'Linux'
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-zigbuild@0.25.0
+          tool: cargo-zigbuild@0.25.1
 
       - name: Build
         run: scripts/build-cli-binaries.sh --target "$TARGET" --out-dir dist
