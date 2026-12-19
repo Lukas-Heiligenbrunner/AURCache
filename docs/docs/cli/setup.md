@@ -99,6 +99,7 @@ database beside the old data, and upgrading is up to you.
 ```bash
 aurcli repo config                     # print the pacman.conf stanza
 aurcli repo config --install           # append it (safe to run twice)
+aurcli repo config --install --trust-key <fingerprint>   # in a script: trust the signing key, no prompt
 sudo pacman -Sy
 ```
 
