@@ -187,9 +187,9 @@ pub(crate) fn run_bounded(mut command: Command, limits: Limits) -> anyhow::Resul
 
 /// Paths outside the server's working directory that hold its secrets.
 ///
-/// The native packages put the server's environment file here, with the
-/// database password and the OAuth secret in it. A path that does not exist
-/// costs nothing to name.
+/// The server's package puts its environment file here, on a host and in the
+/// hybrid image. That file holds the database password and the OAuth secret.
+/// A path that does not exist costs nothing to name.
 const PRIVATE_PATHS: [&str; 1] = ["/etc/aurcache"];
 
 /// The server's own state, each directory as this process resolves it.
@@ -515,6 +515,28 @@ pub(crate) mod tests {
             bridge.private.iter().all(|p| p.is_absolute()),
             "{:?}",
             bridge.private
+        );
+    }
+
+    /// The parse refuses a private path that other users can open. The images
+    /// start with this script, so its commands must name each fixed path.
+    #[test]
+    fn the_images_close_every_fixed_private_path() {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/private-state.sh");
+        let script = std::fs::read_to_string(&script).expect("docker/private-state.sh");
+        let words: Vec<_> = script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .flat_map(str::split_whitespace)
+            .map(|word| word.trim_matches(['"', '\'']))
+            .collect();
+        let missing: Vec<_> = PRIVATE_PATHS
+            .into_iter()
+            .filter(|path| !words.contains(path))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "not closed by private-state.sh: {missing:?}"
         );
     }
 
