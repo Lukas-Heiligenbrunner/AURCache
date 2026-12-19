@@ -1,21 +1,18 @@
 name: Build and Push Docker Images
 
-# Publishes the backend-only image as `aurcache-server`. The `aurcache`
-# name is reserved for the hybrid (server + embedded worker) compatibility
-# image, so existing single-container compose files keep working when they
-# pull `aurcache:latest`. New setups use `aurcache-server` + `aurcache-worker`.
+# Publishes the backend-only image as `aurcache-server`: `:<version>` for a
+# server release tag (and `:latest` for the newest one), `:git` for master.
+# The `aurcache` name is reserved for the hybrid (server + embedded worker)
+# compatibility image, so existing single-container compose files keep working
+# when they pull `aurcache:latest`. New setups use `aurcache-server` +
+# `aurcache-worker`.
 
 on:
   push:
     branches:
       - master
     tags:
-      - '*'
-      # A CLI release tag is release-binaries.yml's alone: until the images
-      # are split per component, any other tag releases them all as `latest`.
-      # GitHub applies the patterns in order and the last match wins, so the
-      # exclusion has to come after '*'.
-      - '!aurcache-cli-v*'
+      - aurcache-server-v*
   # A pull request labelled `preview-image` publishes `pr-<number>`, and every
   # later push to it does too.
   pull_request:
@@ -62,23 +59,15 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Determine image tag
-        id: vars
-        run: |
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            echo "tag=pr-${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${GITHUB_REF}" == "refs/heads/master" ]]; then
-            echo "tag=git" >> "$GITHUB_OUTPUT"
-          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=unknown" >> "$GITHUB_OUTPUT"
-          fi
+        id: ref
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: ./scripts/image-tags.sh
 
       - name: Build server with the local publishing script
-        if: steps.vars.outputs.tag != 'unknown'
         env:
-          IMAGE_TAG: ${{ steps.vars.outputs.tag }}
+          TAG_ARGS: ${{ steps.ref.outputs.tag_args }}
         run: |
-          args=(--images server --tag "$IMAGE_TAG")
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then args+=(--tag latest); fi
-          ./scripts/build-images.sh --push "${args[@]}" "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          read -ra tag_args <<<"$TAG_ARGS"
+          ./scripts/build-images.sh --push --images server \
+            "${tag_args[@]}" "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
