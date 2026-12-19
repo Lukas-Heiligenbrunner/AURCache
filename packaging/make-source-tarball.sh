@@ -8,16 +8,24 @@
 # alternate code path -- the builds then pass --skipinteg, since a tree is not
 # going to match a release checksum.
 #
-# Usage: make-source-tarball.sh <repo-root> <pkgname> <pkgver> <dest-dir>
+# Usage: make-source-tarball.sh <repo-root> <pkgbuild> <dest-dir>
 set -euo pipefail
 
 readonly ROOT=$1
-readonly PKGNAME=$2
-readonly PKGVER=$3
-readonly DEST=$4
+readonly PKGBUILD=$2
+readonly DEST=$3
 
-# The name the PKGBUILD extracts into.
-readonly TOP="AURCache-$PKGVER"
+# The archive takes the name that the PKGBUILD's `source=` gives it
+# (`$pkgname-$pkgver.tar.gz`), and the top directory that its `_srcdir` names.
+# The PKGBUILD is sourced, as makepkg does, because `_srcdir` refers to other
+# variables. When the name disagrees, makepkg does not complain: it downloads
+# the release of that version from GitHub and builds that instead of this tree.
+# shellcheck disable=SC1090,SC2154 # The variables are the PKGBUILD's.
+fields=$(set +eu && source "$PKGBUILD" && printf '%s\n' "$pkgname" "$pkgver" "$_srcdir")
+{ read -r PKGNAME; read -r PKGVER; read -r TOP; } <<<"$fields" || true
+readonly PKGNAME PKGVER TOP
+[[ -n $PKGNAME && -n $PKGVER && -n $TOP ]] ||
+    { echo "make-source-tarball.sh: no pkgname, pkgver or _srcdir in $PKGBUILD" >&2; exit 2; }
 
 mkdir -p "$DEST"
 

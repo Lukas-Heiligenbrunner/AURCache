@@ -26,12 +26,7 @@ mkdir -p "$DEST"
 cp -r "$SRC" "$work"
 cd "$work"
 
-# The tarball has to carry the name the PKGBUILD's `source=` asks for, so its
-# version is read from the PKGBUILD rather than written here. When the two
-# disagree, makepkg does not complain: it downloads the release of that version
-# from GitHub and builds that instead of this tree.
-pkgver=$(awk -F= '/^pkgver=/ {print $2; exit}' PKGBUILD)
-"$ROOT/packaging/make-source-tarball.sh" "$ROOT" "$PKGNAME" "$pkgver" .
+"$ROOT/packaging/make-source-tarball.sh" "$ROOT" "$work/PKGBUILD" .
 
 # `--skipinteg` because the tarball is this tree rather than a release, so it
 # cannot match a release checksum. `--nodeps` because the *build* needs nothing
