@@ -30,7 +30,7 @@ The UI badges reflect the source: `(default)`, `(inherited)` (= global),
 |------------------------|-----------------------|---------------------------------------------------------------------|---------------------------|
 | DB_TYPE                | (POSTGRESQL\| SQLITE) | Type of Database (SQLite, PostgreSQL)                               | SQLITE                    |
 | DB_USER                | String                | POSTGRES Username  (ignored if sqlite)                              | null                      |
-| DB_PWD                 | String                | POSTGRES Password  (ignored if sqlite)                              | null                      |
+| DB_PWD                 | String                | POSTGRES Password, as it is, not percent-encoded (ignored if sqlite). See [Upgrading from 0.5](../overview/upgrading.md#from-0-5) | null                      |
 | DB_HOST                | String                | POSTGRES Host   (ignored if sqlite)                                 | null                      |
 | DB_NAME                | String                | Database name                                                       | 'db.sqlite' or 'postgres' |
 

@@ -1,6 +1,7 @@
 use crate::backup::{self, Backup};
 use crate::helpers::collation::warn_on_stale_collations;
 use crate::helpers::dbtype::database_type;
+use crate::helpers::sqlstate;
 use crate::migration::Migrator;
 use anyhow::{anyhow, bail};
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend};
@@ -35,6 +36,39 @@ fn encode_userinfo(s: &str) -> String {
         }
     }
     out
+}
+
+/// `s` with each `%XX` escape decoded, if it has one and the result is
+/// UTF-8. A `%` that starts no escape stays as it is, as a URL parser leaves
+/// it.
+fn percent_decoded(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut has_escape = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        let escape = (bytes[at] == b'%')
+            .then(|| bytes.get(at + 1..at + 3))
+            .flatten()
+            .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escape {
+            Some(byte) => {
+                out.push(byte);
+                has_escape = true;
+                at += 3;
+            }
+            None => {
+                out.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    if !has_escape {
+        return None;
+    }
+    String::from_utf8(out).ok()
 }
 
 pub async fn init_db() -> anyhow::Result<DatabaseConnection> {
@@ -151,6 +185,38 @@ impl PgServer {
         conn_opts.sqlx_logging_level(LevelFilter::Trace);
         Database::connect(conn_opts).await
     }
+
+    /// Connect to this server's own database.
+    ///
+    /// When Postgres refuses the password and it looks percent-encoded, this
+    /// tries it decoded, and keeps the decoded password if Postgres takes it.
+    /// 0.5.0 put `DB_PWD` into the URL as written, so its users encoded a
+    /// password by hand. The server encodes it itself now.
+    async fn log_in(&mut self) -> Result<DatabaseConnection, sea_orm::DbErr> {
+        let refused = match self.connect(&self.database).await {
+            Err(e) if sqlstate::of(&e).as_deref() == Some(sqlstate::INVALID_PASSWORD) => e,
+            connected => return connected,
+        };
+        let Some(decoded) = percent_decoded(&self.password) else {
+            return Err(refused);
+        };
+        let encoded = std::mem::replace(&mut self.password, decoded);
+        match self.connect(&self.database).await {
+            Ok(db) => {
+                warn!(
+                    "DB_PWD looks percent-encoded. AURCache encodes it itself, so set the plain \
+                     password. AURCache logged in with DB_PWD decoded. See {}/overview/\
+                     upgrading#from-0-5",
+                    aurcache_common::docs::URL
+                );
+                Ok(db)
+            }
+            Err(_) => {
+                self.password = encoded;
+                Err(refused)
+            }
+        }
+    }
 }
 
 /// A database of the server other than `database`, its own as the connection
@@ -169,8 +235,8 @@ fn maintenance_database(database: &str) -> &'static str {
 
 /// Open the Postgres database, copied aside first if a migration is pending.
 async fn open_postgres() -> anyhow::Result<DatabaseConnection> {
-    let server = PgServer::from_env()?;
-    let db = server.connect(&server.database).await?;
+    let mut server = PgServer::from_env()?;
+    let db = server.log_in().await?;
     warn_on_stale_collations(&db).await;
     let Some(first) = backup::first_pending(&db).await? else {
         return Ok(db);
@@ -255,7 +321,7 @@ async fn backup_postgres(
 
 #[cfg(test)]
 mod tests {
-    use super::encode_userinfo;
+    use super::{encode_userinfo, percent_decoded};
 
     /// The characters that structure a URL must not survive into userinfo:
     /// `@` would start a host, `:` a port, `%` an escape.
@@ -264,5 +330,44 @@ mod tests {
         assert_eq!(encode_userinfo("user"), "user");
         assert_eq!(encode_userinfo("p@ss:w%rd"), "p%40ss%3Aw%25rd");
         assert_eq!(encode_userinfo("a/b?c#d"), "a%2Fb%3Fc%23d");
+    }
+
+    /// What a URL parser made of a password that 0.5.0 put into the URL as
+    /// written.
+    #[test]
+    fn a_percent_encoded_password_decodes() {
+        assert_eq!(
+            percent_decoded("p%40ss%3Aword").as_deref(),
+            Some("p@ss:word")
+        );
+        assert_eq!(percent_decoded("caf%C3%A9").as_deref(), Some("café"));
+        assert_eq!(percent_decoded("100%25").as_deref(), Some("100%"));
+        assert_eq!(percent_decoded("50%_off%2F").as_deref(), Some("50%_off/"));
+    }
+
+    /// Only a `%` followed by two hex digits is an escape.
+    #[test]
+    fn a_percent_without_two_hex_digits_stays() {
+        assert_eq!(percent_decoded("p%40%+1").as_deref(), Some("p@%+1"));
+        assert_eq!(percent_decoded("%-1%41").as_deref(), Some("%-1A"));
+    }
+
+    /// Nothing to decode, or bytes that are no text: nothing to try.
+    #[test]
+    fn a_password_without_an_escape_has_no_decoded_form() {
+        for password in ["plain", "100%", "%zz", "%4", "%FF", "%+1", "%-1"] {
+            assert_eq!(percent_decoded(password), None, "{password}");
+        }
+    }
+
+    /// The encoding that the server applies undoes the decoding.
+    #[test]
+    fn decoding_reverses_the_encoding() {
+        for password in ["p@ss:w%rd", "a/b?c#d", "é 漢"] {
+            assert_eq!(
+                percent_decoded(&encode_userinfo(password)).as_deref(),
+                Some(password)
+            );
+        }
     }
 }

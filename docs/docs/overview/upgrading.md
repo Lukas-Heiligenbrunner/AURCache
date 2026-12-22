@@ -179,7 +179,9 @@ The log says what it does; nothing needs an answer.
   updated.
 - **The job timeout** is kept, globally and per package.
 - **`DB_PWD`** is the password itself. If you percent-encoded it for 0.5 so that
-  it differed from `POSTGRES_PASSWORD`, set the plain password.
+  it differed from `POSTGRES_PASSWORD`, set the plain password. Until then,
+  when PostgreSQL refuses the password as written, the server logs in with it
+  decoded and logs a warning.
 
 ### Clients and the repository
 
