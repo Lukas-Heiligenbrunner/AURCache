@@ -19,6 +19,25 @@ set -uo pipefail
 
 log() { printf '[hybrid] %s\n' "$*" >&2; }
 
+# The port that the server listens on for the variable named $1, in decimal:
+# its value when that is a port number, else $2, the default that the server
+# takes too. A port number is what the server's u16 parse takes after a trim:
+# ASCII digits with an optional leading `+` and leading zeros, from 1 to
+# 65535.
+listen_port() {
+    local value="${!1:-}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    local digits="${value#+}"
+    digits="${digits#"${digits%%[!0]*}"}"
+    if [[ "$value" =~ ^\+?[0123456789]+$ ]] && ((${#digits} >= 1 && ${#digits} <= 5)) &&
+        ((digits <= 65535)); then
+        echo "$digits"
+    else
+        echo "$2"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Trust between the two processes.
 #
@@ -31,14 +50,15 @@ log() { printf '[hybrid] %s\n' "$*" >&2; }
 export AURCACHE_ENROLLMENT_TOKEN="${AURCACHE_ENROLLMENT_TOKEN:-$(head -c 32 /dev/urandom | base64 | tr -d '\n')}"
 # The worker dials the server's own worker listener, on whichever port the
 # server was given.
-export AURCACHE_URL="${AURCACHE_URL:-https://localhost:${AURCACHE_WORKER_PORT:-8083}}"
+export AURCACHE_URL="${AURCACHE_URL:-https://localhost:$(listen_port AURCACHE_WORKER_PORT 8083)}"
 # Builds fetch dependencies from the server's own repository listener: the
 # public URL has the port and path pacman clients use, which need not be served
 # in here. localhost reaches it only while builds share this container's
 # network, so a network the operator names, or a repository address they set,
 # is left alone. Checked before DinD sets its own network below.
 if [ -z "${AURCACHE_REPO_URL:-}${AURCACHE_REPO_HOST:-}${AURCACHE_BUILDER_NETWORK:-}" ]; then
-    export AURCACHE_REPO_URL="http://localhost:${AURCACHE_REPO_PORT:-8081}"
+    AURCACHE_REPO_URL="http://localhost:$(listen_port AURCACHE_REPO_PORT 8081)"
+    export AURCACHE_REPO_URL
 fi
 # Proves to the server that the worker presenting it is this container's own,
 # so its row is re-keyed rather than duplicated when the worker comes back under

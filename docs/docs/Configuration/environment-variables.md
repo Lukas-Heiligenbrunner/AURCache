@@ -109,8 +109,10 @@ Unset or empty, each takes every IPv4 interface, on 8080, 8081 and 8083.
 An address is one IPv4 or IPv6 address, without a port or brackets:
 `127.0.0.1` keeps a listener to this machine, `192.168.1.20` to one interface,
 and `::` listens on every interface over IPv6 and, on most Linux systems, IPv4
-as well. A port is a number from 1 to 65535. A value that is neither stops the
-server at startup, naming the variable.
+as well. An address that is not one stops the server at startup, naming the
+variable. A port is a number from 1 to 65535. Any other port value means the
+default port, and the server logs a warning that names the variable and the
+value.
 
 They are for a [native install](../setup/native.md). In a container, every
 interface *is* the container's own, and which host addresses and ports reach
@@ -130,6 +132,19 @@ the certificate as well, so a worker can dial it directly. A worker on the
 same machine that dials `localhost` needs the listener on a loopback address
 or on every interface, and so does the [hybrid image](../workers/hybrid.md)'s
 embedded worker.
+
+#### Kubernetes service links {#kubernetes-service-links}
+
+Kubernetes gives each pod a `<SERVICE>_PORT=tcp://<ip>:<port>` variable for
+every Service in its namespace. A Service named `aurcache-worker` thus sets
+`AURCACHE_WORKER_PORT`, and one named `aurcache-http` or `aurcache-repo` sets
+`AURCACHE_HTTP_PORT` or `AURCACHE_REPO_PORT`. Such a value is not a port, so
+the server listens on the default port and logs a warning that names the
+variable and the Service. To remove the warning, do one of these:
+
+- Set `enableServiceLinks: false` in the pod spec. Kubernetes then sets no
+  such variables.
+- Set the variable to a port number in the pod spec, which takes precedence.
 
 ## Where the server keeps its state
 

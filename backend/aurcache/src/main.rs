@@ -31,9 +31,10 @@ mod startup;
 async fn main() {
     _ = dotenv();
     init_logger();
-    // Before anything else: a listener address or port that does not parse is a
+    // Before anything else: a listener address that does not parse is a
     // configuration mistake, and better refused now than after migrations ran
-    // and the other listeners came up.
+    // and the other listeners came up. A port that does not parse is the
+    // default port, with a warning.
     let listen = ListenAddresses::from_env().unwrap_or_else(|e| {
         tracing::error!("{e}");
         std::process::exit(1);

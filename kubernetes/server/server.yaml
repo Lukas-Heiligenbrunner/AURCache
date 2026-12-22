@@ -49,9 +49,9 @@ spec:
     spec:
       # Kubernetes would otherwise set `<SERVICE>_PORT` variables for every
       # Service in the namespace. The server reads AURCACHE_HTTP_PORT,
-      # AURCACHE_REPO_PORT and AURCACHE_WORKER_PORT as port numbers and stops
-      # on anything else, so a Service named `aurcache-http`, `aurcache-repo`
-      # or `aurcache-worker` would stop it.
+      # AURCACHE_REPO_PORT and AURCACHE_WORKER_PORT as port numbers, so a
+      # Service named `aurcache-http`, `aurcache-repo` or `aurcache-worker`
+      # would make it warn and listen on the default port.
       enableServiceLinks: false
       # Nothing here talks to the Kubernetes API.
       automountServiceAccountToken: false

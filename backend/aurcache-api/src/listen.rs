@@ -2,8 +2,9 @@
 //!
 //! Each listener binds every interface on its default port unless its
 //! variables say otherwise. The values are read once at startup, before
-//! anything else runs, so a typo stops the server with the variable's name
-//! rather than leaving one listener somewhere nobody asked for.
+//! anything else runs. An address that is not one stops the server with the
+//! variable's name, rather than leaving one listener somewhere nobody asked
+//! for. A port that is not one means the default port, with a warning.
 
 use aurcache_common::ports;
 use aurcache_common::server_env::{
@@ -65,50 +66,35 @@ impl ListenAddresses {
     }
 }
 
-/// What a listener variable has to be.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Expected {
-    /// An IP address, such as `0.0.0.0` or `::1`.
-    Address,
-    /// A port from 1 to 65535.
-    Port,
-}
-
-/// A listener variable whose value is not what it has to be.
+/// A listener address variable whose value is not an IP address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidListenSetting {
     pub var: Var,
     pub value: String,
-    pub expected: Expected,
 }
 
 impl std::fmt::Display for InvalidListenSetting {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            var,
-            value,
-            expected,
-        } = self;
-        match expected {
-            Expected::Address => write!(
-                f,
-                "{var} is `{value}`, which is not an IP address; expected one such as \
-                 `0.0.0.0`, `127.0.0.1`, `::` or `::1`, without a port"
-            ),
-            Expected::Port => write!(
-                f,
-                "{var} is `{value}`, which is not a port; expected a number from 1 to 65535"
-            ),
-        }
+        let Self { var, value } = self;
+        write!(
+            f,
+            "{var} is `{value}`, which is not an IP address; expected one such as \
+             `0.0.0.0`, `127.0.0.1`, `::` or `::1`, without a port"
+        )
     }
 }
 
 impl std::error::Error for InvalidListenSetting {}
 
 fn read(address: Var, port: Var, default: SocketAddr) -> Result<SocketAddr, InvalidListenSetting> {
+    let port =
+        parse_port(port, port.get().ok().as_deref(), default.port()).unwrap_or_else(|ignored| {
+            tracing::warn!("{ignored}");
+            ignored.default
+        });
     Ok(SocketAddr::new(
         parse_address(address, address.get().ok().as_deref(), default.ip())?,
-        parse_port(port, port.get().ok().as_deref(), default.port())?,
+        port,
     ))
 }
 
@@ -131,34 +117,96 @@ fn parse_address(
     value.parse().map_err(|_| InvalidListenSetting {
         var,
         value: value.to_string(),
-        expected: Expected::Address,
     })
 }
 
 /// `value` as `var`'s port, `default` when it gives none.
 ///
-/// Port 0 is refused: it asks the system for any free port, which no client
-/// could then be told about.
-fn parse_port(var: Var, value: Option<&str>, default: u16) -> Result<u16, InvalidListenSetting> {
+/// Port 0 is not a port here: it asks the system for any free port, which no
+/// client could then be told about.
+fn parse_port(var: Var, value: Option<&str>, default: u16) -> Result<u16, IgnoredPort> {
     let Some(value) = given(value) else {
         return Ok(default);
     };
     match value.parse::<u16>() {
         Ok(port) if port != 0 => Ok(port),
-        _ => Err(InvalidListenSetting {
+        _ => Err(IgnoredPort {
             var,
             value: value.to_string(),
-            expected: Expected::Port,
+            default,
         }),
+    }
+}
+
+/// A port variable whose value is not a port, so the listener takes the
+/// default port instead.
+///
+/// Kubernetes gives each pod `<SERVICE>_PORT=tcp://<ip>:<port>` for every
+/// Service in its namespace, unless the pod sets `enableServiceLinks: false`.
+/// A Service named `aurcache-worker` thus sets `AURCACHE_WORKER_PORT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IgnoredPort {
+    var: Var,
+    value: String,
+    /// The port used instead.
+    default: u16,
+}
+
+/// The protocols that Kubernetes writes at the start of a service link.
+const SERVICE_LINK_SCHEMES: [&str; 3] = ["tcp://", "udp://", "sctp://"];
+
+impl IgnoredPort {
+    /// Whether the value has the form that Kubernetes gives a service link.
+    fn is_service_link(&self) -> bool {
+        SERVICE_LINK_SCHEMES
+            .iter()
+            .any(|scheme| self.value.starts_with(scheme))
+    }
+
+    /// The Service that would set the variable: its name without `_PORT`, in
+    /// lower case, with `-` for `_`.
+    fn service(&self) -> String {
+        let name = self.var.name();
+        name.strip_suffix("_PORT")
+            .unwrap_or(name)
+            .to_lowercase()
+            .replace('_', "-")
+    }
+}
+
+impl std::fmt::Display for IgnoredPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            var,
+            value,
+            default,
+        } = self;
+        write!(
+            f,
+            "{var} is `{value}`, which is not a port, so the server uses the default port, \
+             {default}. To remove this warning, set {var} to a port number from 1 to 65535."
+        )?;
+        if self.is_service_link() {
+            write!(
+                f,
+                " Kubernetes sets this value for a Service named `{service}`. To stop that, \
+                 set `enableServiceLinks: false` in the pod spec. See \
+                 {docs}/Configuration/environment-variables#kubernetes-service-links",
+                service = self.service(),
+                docs = aurcache_common::docs::URL,
+            )?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_LISTEN_ADDRESS, Expected, InvalidListenSetting, ListenAddresses, parse_address,
+        DEFAULT_LISTEN_ADDRESS, IgnoredPort, InvalidListenSetting, ListenAddresses, parse_address,
         parse_port,
     };
+    use aurcache_common::server_env::AURCACHE_WORKER_PORT;
     use aurcache_common::server_env::{AURCACHE_HTTP_LISTEN_ADDRESS, AURCACHE_REPO_PORT};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -246,7 +294,6 @@ mod tests {
                 InvalidListenSetting {
                     var: AURCACHE_HTTP_LISTEN_ADDRESS,
                     value: value.to_string(),
-                    expected: Expected::Address,
                 }
             );
             let message = err.to_string();
@@ -258,22 +305,58 @@ mod tests {
         }
     }
 
-    /// Port 0 would bind somewhere no client could be told about.
+    /// A value that is not a port means the default port, with a warning, so
+    /// that a typo or a Kubernetes service link does not stop the server.
     #[test]
-    fn refuses_a_port_that_is_not_one_naming_the_variable() {
-        for value in ["0", "65536", "-1", "80a", "8081.0", ":8081"] {
-            let err = parse_port(AURCACHE_REPO_PORT, Some(value), 8081).unwrap_err();
+    fn a_value_that_is_not_a_port_is_the_default() {
+        for value in [
+            "0",
+            "65536",
+            "-1",
+            "80a",
+            "8081.0",
+            ":8081",
+            "http://host:8081",
+            "tcp://10.43.0.12:8081",
+            "tcp://aurcache-repo:8081",
+            "udp://10.43.0.12:53",
+            "sctp://[fd00::1]:9",
+            "tcp://",
+        ] {
             assert_eq!(
-                err,
-                InvalidListenSetting {
+                parse_port(AURCACHE_REPO_PORT, Some(value), 8081),
+                Err(IgnoredPort {
                     var: AURCACHE_REPO_PORT,
                     value: value.to_string(),
-                    expected: Expected::Port,
-                }
+                    default: 8081,
+                })
             );
-            let message = err.to_string();
-            assert!(message.starts_with("AURCACHE_REPO_PORT is `"), "{message}");
-            assert!(message.contains("not a port"), "{message}");
         }
+    }
+
+    #[test]
+    fn the_warning_names_the_variable_the_value_and_the_default() {
+        let ignored = parse_port(AURCACHE_REPO_PORT, Some(" 80a "), 8081).unwrap_err();
+        assert_eq!(
+            ignored.to_string(),
+            "AURCACHE_REPO_PORT is `80a`, which is not a port, so the server uses the default \
+             port, 8081. To remove this warning, set AURCACHE_REPO_PORT to a port number from 1 \
+             to 65535."
+        );
+    }
+
+    #[test]
+    fn the_warning_for_a_service_link_names_the_service_and_the_fix() {
+        let ignored =
+            parse_port(AURCACHE_WORKER_PORT, Some("tcp://10.43.0.12:8083"), 8083).unwrap_err();
+        assert_eq!(
+            ignored.to_string(),
+            "AURCACHE_WORKER_PORT is `tcp://10.43.0.12:8083`, which is not a port, so the server \
+             uses the default port, 8083. To remove this warning, set AURCACHE_WORKER_PORT to a \
+             port number from 1 to 65535. Kubernetes sets this value for a Service named \
+             `aurcache-worker`. To stop that, set `enableServiceLinks: false` in the pod spec. \
+             See https://lukas-heiligenbrunner.github.io/AURCache/docs/Configuration/\
+             environment-variables#kubernetes-service-links"
+        );
     }
 }
