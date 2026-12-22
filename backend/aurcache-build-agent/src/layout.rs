@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 
 pub const BIN_NAME: &str = "aurcache-build-agent";
+/// The directory that a build container has the agent in: root's, and
+/// outside the work directory, so the build user cannot replace the agent.
+pub const AGENT_DIR: &str = "/aurcache/bin";
 /// The capabilities the build container's root has, and no others.
 pub const CAPABILITIES: [&str; 7] = [
     "CHOWN",

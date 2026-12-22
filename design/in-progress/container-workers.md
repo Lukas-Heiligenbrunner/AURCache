@@ -123,8 +123,8 @@ in a container needs exactly the same thing, so it is written once.
   worker keeps working with a newer image. The one thing it gains is
   `openssh` beside `git`, for builds that are given an SSH key.
 
-The Docker worker copies the agent into the build's directory, which is the
-one path it shares with the daemon.
+The Docker worker puts the agent into each build container through the
+engine's archive API, before the container starts.
 
 **Static**, against glibc, because the container it runs in is not the
 worker's: another image, possibly another glibc, possibly another
@@ -484,16 +484,18 @@ worker changes.
 For each job the worker now:
 
 1. makes `<BUILD_ARTIFACT_DIR_LOCAL>/<worker>_<build_id>/`, mode 0755 (it no
-   longer has to be writable by a stranger's uid), with `in/spec.json`,
-   `in/source.tar.gz` and a copy of the agent in `bin/`;
-2. creates the container:
+   longer has to be writable by a stranger's uid), with `in/spec.json` and
+   `in/source.tar.gz`;
+2. creates the container, and puts the agent at `/aurcache/bin/` in it
+   through the engine's archive API before it starts: nothing is run from
+   the build directory, which can be on a `noexec` mount:
 
    | | was | is |
    |---|---|---|
    | user | `ab` | `0` |
    | capabilities | the engine's default set | all dropped, then the seven added |
    | `no-new-privileges` | no | yes |
-   | entrypoint, command | the image's, `bash -leco pipefail <script>` | `/work/bin/aurcache-build-agent build --work /work` |
+   | entrypoint, command | the image's, `bash -leco pipefail <script>` | `/aurcache/bin/aurcache-build-agent build --work /work` |
    | binds | the build directory at `/output`; `pacman.conf` and the mirrorlist over `/etc` | the build directory at `/work` |
    | limits, network, platform, name | | unchanged |
 

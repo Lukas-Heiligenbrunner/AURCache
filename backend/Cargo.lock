@@ -1073,6 +1073,7 @@ dependencies = [
  "bytes",
  "futures",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",

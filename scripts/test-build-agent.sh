@@ -55,6 +55,7 @@ PREFIX=${AURCACHE_TEST_PREFIX:-aurcache-test}
 IMAGE=${BUILDER_IMAGE:-ghcr.io/lukas-heiligenbrunner/aurcache-builder-v2:latest}
 # What serves the test's pacman repository: busybox's httpd.
 REPO_SERVER_IMAGE=busybox:1.37
+# aurcache_build_agent::layout::AGENT_DIR and BIN_NAME
 AGENT=/aurcache/bin/aurcache-build-agent
 # aurcache_build_agent::layout::CAPABILITIES
 CAPABILITIES=(CHOWN DAC_OVERRIDE FOWNER FSETID SETUID SETGID KILL)

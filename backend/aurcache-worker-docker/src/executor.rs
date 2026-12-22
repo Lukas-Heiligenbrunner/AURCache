@@ -1,12 +1,12 @@
 //! The Docker worker's executor: each job in a container of its own, made
 //! from the builder image, with the build agent running the build.
 //!
-//! Per job: the build directory gets the agent and the job's inputs; the
-//! container is created as [`container::render`] says and its output streamed
-//! into the build log; once it ends, the agent's report (or the engine's word
-//! when there is none) becomes the terminal report, and the packages in
-//! `pkg/` are uploaded. The directory and the container are removed on every
-//! path.
+//! Per job: the build directory gets the job's inputs; the container is
+//! created as [`container::render`] says, gets the agent, and its output is
+//! streamed into the build log; once it ends, the agent's report (or the
+//! engine's word when there is none) becomes the terminal report, and the
+//! packages in `pkg/` are uploaded. The directory and the container are
+//! removed on every path.
 
 use anyhow::{Context, Result, anyhow, bail};
 use aurcache_build_agent::layout::Work;
@@ -25,7 +25,7 @@ use bollard::Docker;
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{
     AttachContainerOptions, CreateContainerOptions, CreateImageOptions, InspectContainerOptions,
-    KillContainerOptions, StartContainerOptions, WaitContainerOptions,
+    KillContainerOptions, StartContainerOptions, UploadToContainerOptions, WaitContainerOptions,
 };
 use futures::StreamExt;
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ pub struct DockerExecutor {
     /// How spawned build containers are attached to the network, so the repo
     /// URL in the job's pacman.conf resolves from inside them.
     network: NetworkPlan,
-    /// The agent binary each build directory gets a copy of.
+    /// The agent binary each build container gets a copy of.
     agent: PathBuf,
     /// This worker's own part of the names of its containers and build
     /// directories ([`aurcache_worker_core::identity::Identity::tag`]).
@@ -216,8 +216,9 @@ impl DockerExecutor {
         let ssh = prepared.ssh_access();
         let agent = prepared.credential.map(|credential| credential.agent);
         let spec = spec::for_job(claimed, client.repo(), spec_options(cfg, ssh));
-        workdir::prepare(&target.dirs.local, &self.agent, &spec, &prepared.source)
+        workdir::prepare(&target.dirs.local, &spec, &prepared.source)
             .context("preparing the build directory")?;
+        let archive = self.agent_archive().await?;
 
         self.pull_image(cfg, client, build_id, target.platform)
             .await?;
@@ -229,7 +230,11 @@ impl DockerExecutor {
             network: &self.network,
         });
         let id = self.create(target, body).await?;
-        let run = self.run_container(client, claimed, &id, agent).await;
+        let run = async {
+            self.install_agent(&id, archive).await?;
+            self.run_container(client, claimed, &id, agent).await
+        }
+        .await;
         let oom_killed = match &run {
             Ok(_) => self.oom_killed(&id).await,
             Err(_) => false,
@@ -271,6 +276,34 @@ impl DockerExecutor {
             .await
             .context("creating build container")?;
         Ok(created.id)
+    }
+
+    /// The agent, archived for [`Self::install_agent`]. Read for each build,
+    /// as the worker's package may have replaced it since the last one.
+    async fn agent_archive(&self) -> Result<Vec<u8>> {
+        let agent = self.agent.clone();
+        tokio::task::spawn_blocking(move || {
+            container::agent_archive(&agent)
+                .with_context(|| format!("reading the build agent at {}", agent.display()))
+        })
+        .await?
+    }
+
+    /// Put the agent into the created container's own filesystem, at
+    /// [`container::agent`]. A few MB through the engine's socket for each
+    /// build.
+    async fn install_agent(&self, container_id: &str, archive: Vec<u8>) -> Result<()> {
+        self.docker
+            .upload_to_container(
+                container_id,
+                Some(UploadToContainerOptions {
+                    path: "/".to_string(),
+                    ..Default::default()
+                }),
+                bollard::body_full(archive.into()),
+            )
+            .await
+            .context("putting the build agent into the build container")
     }
 
     /// Start the container, stream its output, and wait for it while honouring

@@ -16,11 +16,12 @@ does support an SSH key for private sources: see
 
 ## How it builds
 
-For each job the worker prepares a build directory holding the job, its
-sources and a copy of the **build agent**, creates a container from the builder
-image with the engine's resource limits, streams the container's output into
-the build log, and uploads the packages the build leaves in the directory. The
-container and the directory are removed afterwards, however the build ended.
+For each job the worker prepares a build directory holding the job and its
+sources, creates a container from the builder image with the engine's resource
+limits, and puts a copy of the **build agent** into that container. It then
+streams the container's output into the build log, and uploads the packages
+the build leaves in the directory. The container and the directory are removed
+afterwards, however the build ended.
 
 When the worker is told to stop (`SIGTERM` or `SIGINT`), it claims nothing
 more, stops the builds it holds and reports them as interrupted, so the server
@@ -55,28 +56,33 @@ not point root's pacman at paths a build can write: no `Include`, `CacheDir`,
 build directory. The default one includes its mirrorlists from
 `/etc/pacman.d`, which is root's.
 
+### The build directory {#build-directory}
+
 With `BUILD_ARTIFACT_DIR` set the worker builds against the mounted Docker
 socket: the directory must be a path the Docker daemon can bind, with the same
-directory visible to the worker. It must be on a filesystem that allows
-executing: the build agent is run from it, so a mount with `noexec` fails
-every build as its container starts. Without it, the [hybrid image](./hybrid.md)
+directory visible to the worker. Nothing is run from it, so a filesystem
+mounted `noexec` is fine. Without it, the [hybrid image](./hybrid.md)
 builds against a Podman it runs inside its own container.
 
 The worker creates the directory mode `0700` and warns at startup when it is
 open to others: keep it `0700`, owned by the worker's user
-([why](../overview/upgrading.md#from-0-6)).
+([why](../overview/upgrading.md#from-0-6)). To fix one that is open, run
+`chmod 700` on the directory on the Docker host: the path that
+`BUILD_ARTIFACT_DIR` names, not the path inside the worker's container.
 
 ### The build agent
 
 The agent is a small static program, `aurcache-build-agent`, that the worker
 brings: it is the build container's entrypoint, and the builder image does not
-contain it. The package and the hybrid image install it at
-`/usr/lib/aurcache/bin/aurcache-build-agent`; `WORKER_BUILD_AGENT` names another
-path. The worker refuses to start without it. It must be statically linked:
-it runs in the builder image, for any architecture, where the worker's own
-libraries are not, and one that is not fails every build as its container
-starts. The [Kubernetes worker](./kubernetes.md) runs the same agent, so a
-build behaves alike on both.
+contain it. The worker puts it into each build container through the engine's
+API before the container starts, about 2 MB for each build. The package and
+the hybrid image install it at `/usr/lib/aurcache/bin/aurcache-build-agent`;
+`WORKER_BUILD_AGENT` names another path. The worker refuses to start without
+it. It must be statically linked: it runs in the builder image, for any
+architecture, where the worker's own libraries are not, and one that is not
+fails every build as its container starts. The
+[Kubernetes worker](./kubernetes.md) runs the same agent, so a build behaves
+alike on both.
 
 Inside the container the agent works in four steps:
 
@@ -252,7 +258,7 @@ variables: [Connecting to AURCache](./split-chroot.md#connecting-to-aurcache),
 | `BUILD_ARTIFACT_DIR_LOCAL` | The same directory as the worker sees it | `builds` under the worker's working directory |
 | `BUILDER_IMAGE` | The image builds run in | `ghcr.io/lukas-heiligenbrunner/aurcache-builder-v2:latest` |
 | `AURCACHE_BUILDER_NETWORK` | The Docker network build containers join, or `host` | the network namespace of the worker's own container |
-| `WORKER_BUILD_AGENT` | The build agent the worker copies into each build | `/usr/lib/aurcache/bin/aurcache-build-agent` |
+| `WORKER_BUILD_AGENT` | The build agent the worker copies into each build container | `/usr/lib/aurcache/bin/aurcache-build-agent` |
 | `WORKER_GIT_SSH_KEY`, `WORKER_SSH_KNOWN_HOSTS` | An SSH key for private sources, and the host keys it is used with: see [Build credentials](#build-credentials) | none |
 
 Set both directory variables, to the same path when the worker and the daemon
