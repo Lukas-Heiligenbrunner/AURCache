@@ -97,12 +97,22 @@ did. This section is what to do before, and what to expect after.
 **Back up.** The upgrade converts the database once and cannot be undone: 0.5
 refuses to start on what it leaves. Going back means restoring a copy.
 
-- PostgreSQL: dump it while 0.5 is still running —
+- PostgreSQL: the server tries to copy the database to
+  `postgres_before_m20261008_000000_from_0_5` (`<DB_NAME>_before_<migration>`)
+  on the same PostgreSQL server before it converts it. To go back, set
+  `DB_NAME` to the copy. The copy needs the `CREATEDB` privilege for `DB_USER`,
+  and no other session connected to the database. When it fails, the log says
+  so and the upgrade continues. A dump made while 0.5 is still running is the
+  safe choice —
   `docker compose exec aurcache_database pg_dump -U aurcache postgres > aurcache-0.5.sql`
   (the user and database are `DB_USER` and `DB_NAME`, `postgres` unless you set
   it).
-- SQLite: the server copies the database to `db.sqlite.pre-upgrade`, beside it
-  in `./aurcache/db`, before converting it. Copying the directory yourself costs
+- SQLite: the server copies the database to
+  `db.sqlite.before-m20261008_000000_from_0_5`, beside it in `./aurcache/db`,
+  before it converts it. To go back, stop the server, move that file to
+  `db.sqlite`, and delete `db.sqlite-wal` and `db.sqlite-shm`: SQLite would
+  otherwise apply them to the file. Move the copy rather than copy it, so that
+  the next upgrade makes a fresh copy. Copying the directory yourself costs
   nothing either.
 - The repository (`./aurcache/repo`) is only added to, but a copy is the only
   way back to exactly what clients saw.
@@ -207,6 +217,38 @@ updates and builds fail until one of them no longer builds it, or is removed.
 ## Going back to an earlier release
 
 Restoring the backup taken before upgrading is the way back from any release.
+The server makes one itself before a start changes the database's schema, and
+the log names it:
+
+- SQLite: the file `db/<DB_NAME>.before-<migration>`, beside the database. To
+  go back, stop the server, move that file to `db/<DB_NAME>`, and delete
+  `db/<DB_NAME>-wal` and `db/<DB_NAME>-shm`. SQLite would otherwise apply them
+  to the file. Move the copy rather than copy it, so that the next upgrade
+  makes a fresh copy. The copy needs room in `db/` for one as large as the
+  database.
+- PostgreSQL: the database `<DB_NAME>_before_<migration>`, on the same server.
+  A name longer than 63 bytes is cut, and a digest of the full `DB_NAME`
+  follows the cut. To go back, set `DB_NAME` to it, percent-encoded as the log
+  shows it. The copy needs the `CREATEDB` privilege for `DB_USER`, a role that
+  can connect to the `postgres` database (`template1` when `DB_NAME` is
+  `postgres`), and no other session connected to the database. Only its owner,
+  `DB_USER`, can connect to it. The copy does not keep settings made with
+  `ALTER DATABASE ... SET`, such as `search_path`. Apply them to the copy
+  again before you use it.
+
+When the copy fails, the log says why and the upgrade continues without a
+copy. A start after a failed upgrade keeps the copy that it finds. That copy
+was made at the first attempt of the upgrade, so it is older than the database
+if the server ran since then.
+
+Each migration is committed on its own, so an upgrade can stop part way. The
+next start then copies a database that no release ran on. After such an
+upgrade, the way back to the release that you upgraded from is the oldest of
+its copies: the one before the first migration that the upgrade applied.
+
+The server does not remove the copies. When the upgrade is known good, you can
+delete them: the file in `db/`, or for PostgreSQL, `DROP DATABASE` on the copy.
+
 Running an earlier server on the database a later one left is not supported,
 and some changes make it fail outright:
 

@@ -122,7 +122,7 @@ pub async fn warn_on_stale_collations(db: &DatabaseConnection) {
 
 /// A database name as SQL, so the printed commands work when pasted even for a
 /// name with capitals or punctuation.
-fn quote_ident(name: &str) -> String {
+pub(crate) fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
