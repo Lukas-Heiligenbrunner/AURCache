@@ -48,7 +48,14 @@ browser is quarantined; `xattr -d com.apple.quarantine aurcli` releases it.
 needs its CA certificates (`ca-certificates` on Debian and Ubuntu) before it
 can reach a server over HTTPS.
 
-With a Rust toolchain, build it from source instead:
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall),
+`cargo binstall aurcache-cli` installs the newest version on crates.io. On a
+system in the table above, it downloads the archive of that release. On
+another system, it builds the crate from source. Only HTTPS vouches for the
+archive: binstall checks no checksum or signature for it.
+
+With a Rust toolchain, build it from crates.io instead:
+`cargo install --locked aurcache-cli`. To build the master branch, use
 `cargo install --locked --git https://github.com/Lukas-Heiligenbrunner/AURCache aurcache-cli`.
 
 ## Connecting
