@@ -440,7 +440,7 @@ mod tests {
     }
 
     fn piped() -> Piped {
-        let (reader, writer) = tokio::io::simplex(64);
+        let (reader, writer) = tokio::io::split(SimplexStream::new_unsplit(64));
         let (settled, is_settled) = watch::channel(false);
         Piped {
             writer,
@@ -525,7 +525,7 @@ mod tests {
 
     #[tokio::test]
     async fn fed_stdin_ends_when_dropped() {
-        let (mut reader, writer) = tokio::io::simplex(64);
+        let (mut reader, writer) = tokio::io::split(SimplexStream::new_unsplit(64));
         let (_settled, is_settled) = watch::channel(false);
         let mut caller = feed(writer, is_settled);
         caller.write_all(b"job").await.unwrap();
@@ -537,7 +537,7 @@ mod tests {
 
     #[tokio::test]
     async fn fed_stdin_fails_once_the_process_is_gone() {
-        let (_reader, writer) = tokio::io::simplex(64);
+        let (_reader, writer) = tokio::io::split(SimplexStream::new_unsplit(64));
         let (settled, is_settled) = watch::channel(false);
         let mut caller = feed(writer, is_settled);
         settled.send_replace(true);
