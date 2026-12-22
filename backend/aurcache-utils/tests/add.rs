@@ -513,6 +513,10 @@ async fn adding_a_name_another_package_builds_is_refused() {
         format!("{err:#}").contains("'no-deps-pkg' is already built by package 'other'"),
         "{err:#}"
     );
+    assert!(
+        format!("{err:#}").contains("then add 'no-deps-pkg' again."),
+        "{err:#}"
+    );
     assert_eq!(Packages::find().count(&env.db).await.unwrap(), 1);
 }
 

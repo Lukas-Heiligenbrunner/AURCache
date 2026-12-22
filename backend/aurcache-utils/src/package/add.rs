@@ -263,7 +263,7 @@ async fn finalize_package_add(
     };
     root.directly_requested = true;
 
-    let added_order = persist_plan(db, context, plan).await?;
+    let added_order = persist_plan(db, context, &requested, plan).await?;
 
     // Fill in the metadata now rather than waiting for the next scheduled
     // version check: the package route reads it straight from the row and has
@@ -433,7 +433,7 @@ pub async fn insert_dependency(
         &mut plan,
     )
     .await?;
-    persist_plan(db, &context, plan).await
+    persist_plan(db, &context, pkgbase, plan).await
 }
 
 /// Add an AUR package as a dependency of `dependent`, and do everything an add
@@ -521,13 +521,15 @@ async fn plan_package_with_deps(
     Ok(())
 }
 
-/// Write a planned add: every package and every edge, in one transaction.
+/// Write a planned add of `requested`: every package and every edge, in one
+/// transaction.
 ///
 /// Returns the inserted pkgbases in dependency-first order, for build
 /// enqueueing.
 async fn persist_plan(
     db: &DatabaseConnection,
     context: &AddContext,
+    requested: &str,
     plan: AddPlan,
 ) -> anyhow::Result<Vec<String>> {
     let AddPlan { packages, edges } = plan;
@@ -552,7 +554,16 @@ async fn persist_plan(
             ..Default::default()
         };
         let inserted = model.insert(&txn).await?;
-        crate::publish::ensure_names_free(&txn, inserted.id, &expected_pkgnames(&inserted)).await?;
+        crate::publish::ensure_names_free(
+            &txn,
+            inserted.id,
+            &expected_pkgnames(&inserted),
+            crate::publish::Retry::Add {
+                requested,
+                added: &added_order,
+            },
+        )
+        .await?;
         ids.insert(pkg.pkgbase.clone(), inserted.id);
         added_order.push(pkg.pkgbase);
     }
@@ -635,7 +646,7 @@ mod tests {
             }],
         };
 
-        let failed = persist_plan(&db, &context, plan).await;
+        let failed = persist_plan(&db, &context, "app", plan).await;
 
         assert!(failed.is_err(), "added app without its dependency");
         assert_eq!(packages::Entity::find().count(&db).await.unwrap(), 0);

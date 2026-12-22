@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, ensure};
 use aurcache_activitylog::activity_utils::ActivityLog;
 use aurcache_activitylog::events::Event;
 use aurcache_common::api::log::BuildRef;
-use aurcache_common::build_state::BuildState;
+use aurcache_common::build_state::{BuildState, BuildTrigger};
 use aurcache_db::helpers::builds::{Transition, refresh_package_status, transition};
 use aurcache_db::helpers::time::now_secs;
 use aurcache_db::lists::JsonList;
@@ -344,7 +344,7 @@ async fn publish(
     }
 
     let mut update = repo.begin(db).await?;
-    let plan = plan(&update, db, &pkg, platform, &described, version).await?;
+    let plan = plan(&update, db, &pkg, build, &described, version).await?;
     for file in &plan.stale {
         update.retire(file)?;
     }
@@ -453,10 +453,11 @@ async fn plan(
     update: &Update<'_>,
     db: &DatabaseConnection,
     pkg: &packages::Model,
-    platform: Platform,
+    build: &builds::Model,
     described: &[Staged],
     version: String,
 ) -> anyhow::Result<Plan> {
+    let platform = build.platform;
     let pkgnames: Vec<String> = described
         .iter()
         .map(|staged| staged.entry.pkgname.clone())
@@ -466,7 +467,11 @@ async fn plan(
         "the build stages two files of one package name: a build publishes each name once"
     );
     // Again, for refreshes that raced on PostgreSQL.
-    ensure_names_free(db, pkg.id, &pkgnames).await?;
+    let retry = match build.trigger {
+        BuildTrigger::Upload => Retry::Upload,
+        BuildTrigger::User | BuildTrigger::AutoUpdate | BuildTrigger::TimeoutRetry => Retry::Update,
+    };
+    ensure_names_free(db, pkg.id, &pkgnames, retry).await?;
     let named = update
         .published_files_named(db, platform, &pkgnames)
         .await?;
@@ -511,30 +516,93 @@ pub(crate) struct NamesRow {
 }
 
 impl NamesRow {
-    fn names(&self) -> Vec<String> {
+    pub(crate) fn names(&self) -> Vec<String> {
         names_of(&self.name, self.split_packages.as_ref())
     }
 
-    /// "'foo' is already built by package 'bar'", for each of `names` that
-    /// this package builds. For an orphan, it also says when the name is
-    /// freed.
-    pub(crate) fn refusals<'a>(&'a self, names: &'a [String]) -> impl Iterator<Item = String> + 'a {
+    /// Why package `requester` may not build `name`, which this package
+    /// builds, and how to fix it. For an orphan, it also says when the name
+    /// is freed.
+    pub(crate) fn refusal(&self, name: &str, requester: &str, retry: Retry<'_>) -> String {
+        let holder = &self.name;
+        let docs = format!(
+            "{}/overview/upgrading#one-package-per-package-name",
+            aurcache_common::docs::URL
+        );
+        if let Retry::Add { requested, added } = retry
+            && added.contains(holder)
+        {
+            return format!(
+                "'{name}' is built by both '{holder}' and '{requester}', so adding \
+                 '{requested}' added nothing: one package builds each package name. To choose \
+                 the package that builds '{name}', add '{holder}' and '{requester}' one at a \
+                 time. See {docs}"
+            );
+        }
         let orphan = if self.orphaned_at.is_some() {
             " (an orphaned dependency, deleted once its grace period is over and no other package needs it)"
         } else {
             ""
         };
-        self.names()
-            .into_iter()
-            .filter(|name| names.contains(name))
-            .map(move |name| {
-                format!(
-                    "'{name}' is already built by package '{}'{orphan}",
-                    self.name
-                )
-            })
+        format!(
+            "'{name}' is already built by package '{holder}'{orphan}, so package \
+             '{requester}' cannot build it. To build it from '{requester}', remove '{holder}' \
+             with `aurcli pkg rm {holder}`, then {retry}. A package that still depends on \
+             '{holder}' keeps it: remove that package too, and add it again afterwards. See \
+             {docs}",
+            retry = retry.advice(requester),
+        )
     }
 }
+
+/// What to do again with a package refused a name, once the package that
+/// builds that name is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retry<'a> {
+    /// Add `requested` again: the refused add left nothing. `requested` is
+    /// the package that the add was for, the refused one or a package that
+    /// needs it. `added` are the packages that the add inserted before the
+    /// refused one: the add does not keep them either.
+    Add {
+        requested: &'a str,
+        added: &'a [String],
+    },
+    /// Update it even when its version did not change, which records its
+    /// names and builds it.
+    Update,
+    /// Upload its files again: the refused upload failed its build.
+    Upload,
+    /// Run the refused restore again: it wrote nothing.
+    Restore,
+}
+
+impl Retry<'_> {
+    fn advice(self, requester: &str) -> String {
+        match self {
+            Self::Add { requested, .. } => format!("add '{requested}' again"),
+            Self::Update => {
+                format!("update '{requester}' with `aurcli pkg update --force {requester}`")
+            }
+            Self::Upload => {
+                format!("upload the files again with `aurcli pkg upload {requester} <files>...`")
+            }
+            Self::Restore => "run the restore again".to_string(),
+        }
+    }
+}
+
+/// A package refused a name that another package builds. The message says
+/// how to fix it.
+#[derive(Debug)]
+pub(crate) struct NameTaken(String);
+
+impl std::fmt::Display for NameTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NameTaken {}
 
 pub(crate) async fn names_rows<C: ConnectionTrait>(db: &C) -> Result<Vec<NamesRow>, DbErr> {
     Packages::find()
@@ -555,17 +623,25 @@ pub(crate) async fn names_rows<C: ConnectionTrait>(db: &C) -> Result<Vec<NamesRo
 /// Called in the transaction that records the names. On SQLite that
 /// transaction holds the write lock by then; on PostgreSQL two concurrent ones
 /// can both pass, so publishing checks again.
+///
+/// The refusal ends with `retry`, the step that follows its fix.
 pub(crate) async fn ensure_names_free<C: ConnectionTrait>(
     db: &C,
     pkg_id: i32,
     names: &[String],
+    retry: Retry<'_>,
 ) -> anyhow::Result<()> {
-    for other in names_rows(db).await? {
+    let rows = names_rows(db).await?;
+    let requester = rows
+        .iter()
+        .find(|row| row.id == pkg_id)
+        .map_or_else(|| format!("#{pkg_id}"), |row| row.name.clone());
+    for other in &rows {
         if other.id == pkg_id {
             continue;
         }
-        if let Some(refusal) = other.refusals(names).next() {
-            bail!("{refusal}");
+        if let Some(name) = other.names().iter().find(|name| names.contains(name)) {
+            return Err(NameTaken(other.refusal(name, &requester, retry)).into());
         }
     }
     Ok(())
@@ -851,26 +927,110 @@ pub(crate) fn artifact(expected: &[String], filename: &str) -> anyhow::Result<Ar
 mod tests {
     use super::*;
 
-    /// A name that an orphan builds stays taken, and the refusal says when it
-    /// is freed.
+    /// A name that an orphan builds stays taken, and the refusal names the
+    /// package refused, says when the name is freed and how to free it now.
     #[tokio::test]
     async fn an_orphans_name_is_refused_saying_when_it_is_freed() {
         let db = aurcache_db::testing::memory_db().await;
-        let orphan = aurcache_db::testing::package("orphan")
+        aurcache_db::testing::package("orphan")
             .dependency_only()
             .with(|row| row.orphaned_at = sea_orm::Set(Some(1000)))
             .insert(&db)
             .await;
+        let requester = aurcache_db::testing::package("orphan-git")
+            .insert(&db)
+            .await;
 
-        let refused = ensure_names_free(&db, orphan.id + 1, &["orphan".to_string()])
+        let refused = ensure_names_free(&db, requester.id, &["orphan".to_string()], Retry::Update)
             .await
             .unwrap_err();
 
         assert_eq!(
             refused.to_string(),
-            "'orphan' is already built by package 'orphan' \
-             (an orphaned dependency, deleted once its grace period is over and no other \
-             package needs it)"
+            "'orphan' is already built by package 'orphan' (an orphaned dependency, deleted \
+             once its grace period is over and no other package needs it), so package \
+             'orphan-git' cannot build it. To build it from 'orphan-git', remove 'orphan' with \
+             `aurcli pkg rm orphan`, then update 'orphan-git' with `aurcli pkg update --force \
+             orphan-git`. A package that still depends on 'orphan' keeps it: remove that \
+             package too, and add it again afterwards. See \
+             https://lukas-heiligenbrunner.github.io/AURCache/docs/overview/\
+             upgrading#one-package-per-package-name"
+        );
+    }
+
+    /// The refusal of a dependency that an add plans says to add again the
+    /// package that the add was for.
+    #[tokio::test]
+    async fn a_refused_add_says_to_add_the_requested_package_again() {
+        let db = aurcache_db::testing::memory_db().await;
+        aurcache_db::testing::package("holder").insert(&db).await;
+        let dependency = aurcache_db::testing::package("dep").insert(&db).await;
+        let retry = Retry::Add {
+            requested: "app",
+            added: &[],
+        };
+
+        let refused = ensure_names_free(&db, dependency.id, &["holder".to_string()], retry)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            refused.to_string(),
+            "'holder' is already built by package 'holder', so package 'dep' cannot build \
+             it. To build it from 'dep', remove 'holder' with `aurcli pkg rm holder`, then add \
+             'app' again. A package that still depends on 'holder' keeps it: remove that \
+             package too, and add it again afterwards. See \
+             https://lukas-heiligenbrunner.github.io/AURCache/docs/overview/\
+             upgrading#one-package-per-package-name"
+        );
+    }
+
+    /// When the package that builds the name came with the same add, the add
+    /// took it back too, so there is nothing to remove.
+    #[tokio::test]
+    async fn a_name_two_packages_of_one_add_build_says_to_add_them_one_at_a_time() {
+        let db = aurcache_db::testing::memory_db().await;
+        aurcache_db::testing::package("first").insert(&db).await;
+        let second = aurcache_db::testing::package("second").insert(&db).await;
+        let added = ["first".to_string()];
+        let retry = Retry::Add {
+            requested: "app",
+            added: &added,
+        };
+
+        let refused = ensure_names_free(&db, second.id, &["first".to_string()], retry)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            refused.to_string(),
+            "'first' is built by both 'first' and 'second', so adding 'app' added nothing: \
+             one package builds each package name. To choose the package that builds \
+             'first', add 'first' and 'second' one at a time. See \
+             https://lukas-heiligenbrunner.github.io/AURCache/docs/overview/\
+             upgrading#one-package-per-package-name"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_restore_says_to_run_it_again() {
+        let db = aurcache_db::testing::memory_db().await;
+        aurcache_db::testing::package("holder")
+            .with(|row| {
+                row.split_packages = sea_orm::Set(Some(JsonList::new(["holder", "restored"])));
+            })
+            .insert(&db)
+            .await;
+        let rows = names_rows(&db).await.unwrap();
+
+        assert_eq!(
+            rows[0].refusal("restored", "restored", Retry::Restore),
+            "'restored' is already built by package 'holder', so package 'restored' cannot \
+             build it. To build it from 'restored', remove 'holder' with `aurcli pkg rm \
+             holder`, then run the restore again. A package that still depends on 'holder' \
+             keeps it: remove that package too, and add it again afterwards. See \
+             https://lukas-heiligenbrunner.github.io/AURCache/docs/overview/\
+             upgrading#one-package-per-package-name"
         );
     }
 

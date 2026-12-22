@@ -266,9 +266,15 @@ pub async fn warn_about_shared_names(db: &DatabaseConnection) {
             for name in shared {
                 warn!(
                     "'{}' is built by more than one package ({}); their updates and \
-                     builds fail until one of them no longer builds it, or is removed",
+                     builds fail until one of them no longer builds it, or is removed. Remove \
+                     the one that must not build it with `aurcli pkg rm <package>`, then \
+                     update the other with `aurcli pkg update --force <package>`. A package \
+                     that still depends on the removed one keeps it: remove that package too, \
+                     and add it again afterwards. See \
+                     {}/overview/upgrading#one-package-per-package-name",
                     name.name,
-                    name.packages.join(", ")
+                    name.packages.join(", "),
+                    aurcache_common::docs::URL
                 );
             }
         }

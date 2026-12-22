@@ -215,6 +215,16 @@ Earlier releases published both whenever their versions differed, so
 Packages whose sources already build the same name when you upgrade are named
 in the log at each start (`'x' is built by more than one package`). Their
 updates and builds fail until one of them no longer builds it, or is removed.
+This can happen after an upgrade from 0.5, for example when one package builds
+a split package that another package was added for. To keep the package that
+builds them all:
+
+1. Remove the other one with `aurcli pkg rm <package>`, or with **Remove
+   package** on its page. A package that another package still depends on
+   stays. Remove that package too, and add it again after the next step.
+2. Update the package that you keep, with `aurcli pkg update --force
+   <package>`. This records its names and its dependencies again, and builds
+   it.
 
 ## Going back to an earlier release
 

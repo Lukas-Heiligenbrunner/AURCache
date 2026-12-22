@@ -2,7 +2,7 @@
 //! what the database records, and what a failure leaves untouched.
 
 use aurcache_activitylog::activity_utils::ActivityLog;
-use aurcache_common::build_state::BuildState;
+use aurcache_common::build_state::{BuildState, BuildTrigger};
 use aurcache_db::prelude::{Builds, Files, Packages};
 use aurcache_utils::publish::{interrupted, publish_build, publish_with_recovery};
 use aurcache_utils::repository::Repository;
@@ -282,6 +282,7 @@ async fn a_name_another_package_builds_fails_the_build_and_changes_nothing() {
         log.contains("'hello' is already built by package 'other'"),
         "{log}"
     );
+    assert!(log.contains("`aurcli pkg update --force hello`"), "{log}");
     assert_eq!(
         aurcache_utils::publish::shared_names(&db).await.unwrap(),
         [aurcache_utils::publish::SharedName {
@@ -308,6 +309,39 @@ async fn a_name_another_package_builds_fails_the_build_and_changes_nothing() {
     assert!(
         !repo.staging_dir(1).exists(),
         "staging is cleared on failure too"
+    );
+}
+
+/// A refused upload is fixed by uploading again: updating the package would
+/// build it rather than publish the files.
+#[tokio::test]
+async fn a_refused_upload_says_to_upload_again() {
+    let db = db().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = Repository::new(tmp.path());
+    package(&db, 1, "holder").await;
+    package(&db, 2, "uploaded").await;
+    db.execute_unprepared(
+        "UPDATE packages SET split_packages = '[\"holder\",\"uploaded\"]' WHERE id = 1",
+    )
+    .await
+    .unwrap();
+    publishing_build(&db, 1, 2).await;
+    db.execute_unprepared(&format!(
+        "UPDATE builds SET trigger = {} WHERE id = 1",
+        BuildTrigger::Upload.as_i32()
+    ))
+    .await
+    .unwrap();
+    stage(&repo, 1, "uploaded", "1.0-1");
+
+    publish_build(&db, &repo, &ActivityLog::discarding(), 1).await;
+
+    assert_eq!(status(&db, 1).await, BuildState::Failed);
+    let log = log_of("uploaded", 1).await;
+    assert!(
+        log.contains("upload the files again with `aurcli pkg upload uploaded <files>...`"),
+        "{log}"
     );
 }
 

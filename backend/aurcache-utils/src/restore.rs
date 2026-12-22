@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::Sender;
 
 use crate::package::source_facts::{SourceFacts, pkg_deps, record_source_names};
-use crate::publish::names_rows;
+use crate::publish::{NameTaken, Retry, names_rows};
 use crate::repository::{Repository, read_if_there};
 use crate::services::Services;
 use crate::settings::Change;
@@ -427,17 +427,22 @@ pub async fn apply(
                 step: RestoreStep::Source,
                 error: format!("{e:#}"),
             });
-            report_failure(
-                &progress,
-                pkgbase,
+            // A name that another package builds comes with its own fix.
+            let error = if e.downcast_ref::<NameTaken>().is_some() {
+                format!(
+                    "imported, but its names could not be recorded, so other packages \
+                     will not find it by its split package names or what it provides: {e:#}. \
+                     {KEEPS_UNNEEDED}"
+                )
+            } else {
                 format!(
                     "imported, but its source could not be read, so other packages \
-                         will not find it by its split package names or what it provides: {e:#}. \
-                         Fix the source and restore again with --on-existing overwrite. \
-                         {KEEPS_UNNEEDED}"
-                ),
-            )
-            .await;
+                     will not find it by its split package names or what it provides: {e:#}. \
+                     Fix the source and restore again with --on-existing overwrite. \
+                     {KEEPS_UNNEEDED}"
+                )
+            };
+            report_failure(&progress, pkgbase, error).await;
             unresolved.insert(pkgbase.clone());
         }
     }
@@ -751,15 +756,20 @@ pub async fn write_rows(
     if !options.clear {
         // A concurrent add can still take one of these names; publishing then refuses it.
         let rows = names_rows(db).await?;
-        let inserted: Vec<String> = dump
+        let inserted: HashSet<&str> = dump
             .packages
             .keys()
             .filter(|pkgbase| rows.iter().all(|row| &row.name != *pkgbase))
-            .cloned()
+            .map(String::as_str)
             .collect();
         let refusals: Vec<String> = rows
             .iter()
-            .flat_map(|row| row.refusals(&inserted))
+            .flat_map(|row| {
+                row.names()
+                    .into_iter()
+                    .filter(|name| inserted.contains(name.as_str()))
+                    .map(|name| row.refusal(&name, &name, Retry::Restore))
+            })
             .collect();
         if !refusals.is_empty() {
             anyhow::bail!("{}", refusals.join("; "));

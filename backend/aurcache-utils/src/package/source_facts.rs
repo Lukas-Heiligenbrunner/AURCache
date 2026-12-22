@@ -107,7 +107,8 @@ pub(crate) async fn record_source_names(
     .update(&txn)
     .await?;
     let names = names_of(pkgbase, split_packages.as_ref());
-    crate::publish::ensure_names_free(&txn, parsed.id, &names).await?;
+    crate::publish::ensure_names_free(&txn, parsed.id, &names, crate::publish::Retry::Update)
+        .await?;
     txn.commit().await?;
     Ok(())
 }
