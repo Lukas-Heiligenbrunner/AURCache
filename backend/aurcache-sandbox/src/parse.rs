@@ -153,15 +153,21 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Request, Strin
 
 /// Confine this process and exec the program; returns only on failure.
 fn run(request: &Request, landlock_disabled: bool) -> Result<std::convert::Infallible, String> {
-    // Refused in either mode: the walk granting what is not private would
-    // ignore `/` without a word, and as root `check_closed` would instead
-    // advise closing `/`, or let `/missing/..` through.
-    if let Err(root) = crate::exclusions(&request.private) {
-        return Err(format!(
-            "--private {} is the whole filesystem, and a parse that can read nothing cannot run",
-            root.display()
-        ));
-    }
+    // Left out in either mode: the walk granting what is not private would
+    // ignore `/`, and as root `check_closed` would instead advise closing
+    // `/`, or let `/missing/..` through.
+    let crate::WithoutRoot {
+        kept: private,
+        roots,
+    } = crate::without_root(request.private.clone());
+    crate::warn_about_roots(
+        &roots,
+        "--private",
+        &format!(
+            "{}/Configuration/package-parsing#protected-directories",
+            crate::DOCS_URL
+        ),
+    );
 
     let (Some(dir), Some(file)) = (request.pkgbuild.parent(), request.pkgbuild.file_name()) else {
         return Err(format!(
@@ -176,7 +182,7 @@ fn run(request: &Request, landlock_disabled: bool) -> Result<std::convert::Infal
     // Where the program reads the PKGBUILD from. The memfd is kept alive
     // until the exec, which inherits it.
     let (path_arg, _memfd) = if as_root {
-        let user = parse_user(&request.private)?;
+        let user = parse_user(&private)?;
         let memfd = copy_to_memfd(&request.pkgbuild, user)?;
         // The server's directories are closed to the parse user; start it
         // somewhere it can stand.
@@ -197,7 +203,7 @@ fn run(request: &Request, landlock_disabled: bool) -> Result<std::convert::Infal
                     .into(),
             );
         }
-        restrict_with_landlock(dir, &request.private, request.network)?;
+        restrict_with_landlock(dir, &private, request.network)?;
         std::env::set_current_dir(dir)
             .map_err(|e| format!("cannot enter {}: {e}", dir.display()))?;
         (OsString::from(file), None)
@@ -609,11 +615,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A private path that really is `/` refuses the parse, as root or not.
-    /// The PKGBUILD `/` names no file, so nothing is confined or run should
-    /// the check ever come later.
+    /// A private path that really is `/` is left out, as root or not: the
+    /// parse goes on to the next check. The PKGBUILD `/` names no file, so
+    /// nothing is confined or run.
     #[test]
-    fn a_private_root_is_refused() {
+    fn a_private_root_is_left_out() {
         for listed in ["/", "/usr/.."] {
             let request = Request {
                 pkgbuild: "/".into(),
@@ -623,13 +629,7 @@ mod tests {
                 args: Vec::new(),
             };
             let Err(refused) = run(&request, false);
-            assert_eq!(
-                refused,
-                format!(
-                    "--private {listed} is the whole filesystem, and a parse that can read \
-                     nothing cannot run"
-                )
-            );
+            assert_eq!(refused, "/ does not name a file");
         }
     }
 

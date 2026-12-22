@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use alpm_pkgbuild::bridge::BridgeOutput;
@@ -229,6 +230,110 @@ fn signing_files(config: aurcache_signing::KeyConfig) -> impl Iterator<Item = Pa
         .filter(|path| !path.as_os_str().is_empty())
 }
 
+/// `dirs`, as listed in `AURCACHE_PROTECTED_DIR`, without those that really
+/// are `/` ([`real_path`]), with a warning about them once per process.
+///
+/// A parse that can read nothing cannot run, so `/` protects nothing. The
+/// sandbox leaves it out too. Left out here, the warning names the variable
+/// that listed it.
+fn without_root(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let (roots, kept): (Vec<PathBuf>, Vec<PathBuf>) = dirs
+        .into_iter()
+        .partition(|dir| real_path(dir).is_some_and(|real| real == Path::new("/")));
+    if !roots.is_empty() {
+        WARNED.call_once(|| {
+            for root in &roots {
+                tracing::warn!("{}", root_warning(root));
+            }
+        });
+    }
+    kept
+}
+
+/// How many symlinks [`real_path`] follows before giving up, as many as the
+/// kernel does.
+const MAX_LINKS: usize = 40;
+
+/// Where `path` really is, whether or not it exists, as `aurcache-sandbox`
+/// resolves a private path. It must agree with the sandbox, which this crate
+/// does not link, on which path is `/`.
+///
+/// The walk is the kernel's: from `/`, or the current directory for a
+/// relative path, one component after the other, every symlink on the way
+/// followed, dangling ones included. A missing name is assumed to be created
+/// as a directory: the names after it are added as written, and a `..` among
+/// them cancels the last, so `/gone/..` is `/`. A name whose lookup fails for
+/// another reason than not existing is taken as missing too. `None` for a
+/// link loop or more than [`MAX_LINKS`] links, or for a relative path when
+/// the current directory cannot be read.
+fn real_path(path: &Path) -> Option<PathBuf> {
+    // The components still to walk, the next one last. A link's target takes
+    // its place, to be walked from the directory holding the link.
+    let mut todo: Vec<PathBuf> = path
+        .components()
+        .rev()
+        .map(|part| part.as_os_str().into())
+        .collect();
+    let mut real = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().ok()?
+    };
+    // The names below `real` that do not exist yet, the deepest last.
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut links = 0;
+    while let Some(part) = todo.pop() {
+        match part.components().next() {
+            Some(Component::RootDir) => real = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                if missing.pop().is_none() {
+                    // `/..` is `/`.
+                    real.pop();
+                }
+            }
+            Some(Component::Normal(name)) if missing.is_empty() => {
+                let next = real.join(name);
+                if let Ok(target) = std::fs::read_link(&next) {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return None;
+                    }
+                    todo.extend(
+                        target
+                            .components()
+                            .rev()
+                            .map(|part| part.as_os_str().into()),
+                    );
+                } else if next.symlink_metadata().is_ok() {
+                    real = next;
+                } else {
+                    missing.push(name.to_owned());
+                }
+            }
+            Some(Component::Normal(name)) => missing.push(name.to_owned()),
+            Some(Component::CurDir | Component::Prefix(_)) | None => {}
+        }
+    }
+    Some(missing.into_iter().fold(real, |real, name| real.join(name)))
+}
+
+/// The warning for `path`, an entry of `AURCACHE_PROTECTED_DIR` as written,
+/// which really is `/`.
+fn root_warning(path: &Path) -> String {
+    let var = aurcache_common::server_env::AURCACHE_PROTECTED_DIR;
+    let what = if path == Path::new("/") {
+        format!("`/` in {var}")
+    } else {
+        format!("`{}` in {var} is `/`, so it", path.display())
+    };
+    format!(
+        "{what} protects nothing and is ignored. List the directories to protect. See \
+         {}/Configuration/package-parsing#protected-directories",
+        aurcache_common::docs::URL
+    )
+}
+
 impl Bridge {
     /// Resolve the installed layout.
     ///
@@ -249,11 +354,12 @@ impl Bridge {
         let extra = aurcache_common::server_env::AURCACHE_PROTECTED_DIR
             .get_os()
             .filter(|v| !v.is_empty());
+        let extra: Vec<PathBuf> = extra.iter().flat_map(std::env::split_paths).collect();
         // Absolute, because the sandbox is not started where the server runs.
         let mut private: Vec<PathBuf> = private_state()
             .into_iter()
             .chain(PRIVATE_PATHS.map(PathBuf::from))
-            .chain(extra.iter().flat_map(std::env::split_paths))
+            .chain(without_root(extra))
             .map(|dir| cwd.join(dir))
             .collect();
         private.dedup();
@@ -426,6 +532,52 @@ fn retry_fixed(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// `/` however it is written is left out, and the rest stay in order. A
+    /// `..` after a missing name cancels it, as in the sandbox.
+    #[test]
+    fn a_protected_root_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("root");
+        std::os::unix::fs::symlink("/", &link).unwrap();
+        let dirs: Vec<PathBuf> = [
+            "/srv/secret",
+            "/",
+            "/usr/..",
+            "//",
+            "/nonexistent/aurcache",
+            "/nonexistent/..",
+            "/nonexistent/aurcache/../..",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .chain([link])
+        .collect();
+        assert_eq!(
+            without_root(dirs),
+            vec![
+                PathBuf::from("/srv/secret"),
+                PathBuf::from("/nonexistent/aurcache")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_root_warning_names_the_entry_the_variable_and_the_fix() {
+        assert_eq!(
+            root_warning(Path::new("/")),
+            "`/` in AURCACHE_PROTECTED_DIR protects nothing and is ignored. List the \
+             directories to protect. See https://lukas-heiligenbrunner.github.io/AURCache/docs/\
+             Configuration/package-parsing#protected-directories"
+        );
+        assert_eq!(
+            root_warning(Path::new("/usr/..")),
+            "`/usr/..` in AURCACHE_PROTECTED_DIR is `/`, so it protects nothing and is \
+             ignored. List the directories to protect. See \
+             https://lukas-heiligenbrunner.github.io/AURCache/docs/\
+             Configuration/package-parsing#protected-directories"
+        );
+    }
 
     /// The bridge and the sandbox are installed by the images, not by a plain
     /// `cargo test`, so tests that parse a PKGBUILD skip without them. CI sets

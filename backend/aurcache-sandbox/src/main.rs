@@ -148,19 +148,48 @@ fn with_real_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `listed`, each where it really is ([`with_real_paths`]), to be kept
-/// unreadable by [`read_grants_excluding`]; or, as the error, the listed path
-/// that really is `/`. The walk never meets `/` as an entry, so it would
-/// ignore that one without a word while honouring the rest, and protecting `/`
-/// cannot mean anything a confined program can run under either: it could read
-/// nothing, its own executable included.
-fn exclusions(listed: &[PathBuf]) -> Result<Vec<PathBuf>, PathBuf> {
-    let real = with_real_paths(listed.to_vec());
-    match real.iter().position(|path| path == Path::new("/")) {
-        Some(at) => Err(listed[at].clone()),
-        None => Ok(real),
+/// `listed`, split into the paths that really are `/` and the rest, each as
+/// written and in its order.
+///
+/// Protecting `/` cannot mean anything that a confined program can run
+/// under: it could read nothing, its own executable included. The read walk
+/// never meets `/` as an entry, so such a path protects nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WithoutRoot {
+    kept: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+}
+
+fn without_root(listed: Vec<PathBuf>) -> WithoutRoot {
+    let (roots, kept) = listed
+        .into_iter()
+        .partition(|path| real_path(path).is_some_and(|real| real == Path::new("/")));
+    WithoutRoot { kept, roots }
+}
+
+/// Print a warning on stderr for each of `roots`, listed in `source`, that
+/// links `docs`.
+fn warn_about_roots(roots: &[PathBuf], source: &str, docs: &str) {
+    for root in roots {
+        eprintln!(
+            "aurcache-sandbox: warning: {}",
+            root_warning(root, source, docs)
+        );
     }
 }
+
+/// The warning for `path`, which really is `/`, in `source`.
+fn root_warning(path: &Path, source: &str, docs: &str) -> String {
+    let what = if path == Path::new("/") {
+        format!("`/` in {source}")
+    } else {
+        format!("`{}` in {source} is `/`, so it", path.display())
+    };
+    format!("{what} protects nothing and is ignored. List the directories to protect. See {docs}")
+}
+
+/// The documentation's root, for warnings that link a page.
+const DOCS_URL: &str = "https://lukas-heiligenbrunner.github.io/AURCache/docs";
 
 /// How many symlinks [`real_path`] follows before giving up, as many as the
 /// kernel does.
@@ -302,6 +331,52 @@ fn read_grants_excluding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path that really is `/` is left out, however it is written, and the
+    /// rest stay in their order.
+    #[test]
+    fn without_root_leaves_out_only_the_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurcache-sandbox-test-noroot-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("root");
+        std::os::unix::fs::symlink("/", &root).unwrap();
+
+        let listed: Vec<PathBuf> = ["/etc/aurcache", "/", "//", "/.", "/usr/..", "/srv/secret"]
+            .into_iter()
+            .map(PathBuf::from)
+            .chain([root.clone()])
+            .collect();
+        assert_eq!(
+            without_root(listed),
+            WithoutRoot {
+                kept: vec![PathBuf::from("/etc/aurcache"), PathBuf::from("/srv/secret")],
+                roots: ["/", "//", "/.", "/usr/.."]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .chain([root])
+                    .collect(),
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_root_warning_says_what_to_do() {
+        assert_eq!(
+            root_warning(Path::new("/"), "the list", "https://docs"),
+            "`/` in the list protects nothing and is ignored. List the directories to \
+             protect. See https://docs"
+        );
+        assert_eq!(
+            root_warning(Path::new("/usr/.."), "the list", "https://docs"),
+            "`/usr/..` in the list is `/`, so it protects nothing and is ignored. List the \
+             directories to protect. See https://docs"
+        );
+    }
 
     /// The whole point of the walk: a short list of secrets stays unreadable
     /// while everything else is granted, without enumerating the filesystem by
