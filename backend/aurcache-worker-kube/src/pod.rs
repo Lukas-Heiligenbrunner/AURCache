@@ -3,7 +3,7 @@
 
 use crate::config::{Config, PodExtras};
 use anyhow::{Result, anyhow};
-use aurcache_build_agent::layout;
+use aurcache_build_agent::layout::{self, AGENT_DIR};
 use aurcache_common::worker::JobDescriptor;
 use aurcache_worker_container::arch;
 use aurcache_worker_core::protocol::Timeout;
@@ -30,7 +30,6 @@ pub const WORK: &str = "/work";
 /// The ServiceAccount that build pods run as: bound to nothing, token never mounted.
 pub const SERVICE_ACCOUNT: &str = "aurcache-build";
 
-const TOOLS: &str = "/aurcache/bin";
 /// Where the agent lives in the dispatcher's image.
 const AGENT_IN_IMAGE: &str = "/usr/local/bin";
 /// The user that `stage` and `hold` run as.
@@ -166,7 +165,7 @@ pub fn agent_path() -> String {
 /// names.
 #[must_use]
 pub fn build_agent_path() -> String {
-    format!("{TOOLS}/{}", layout::BIN_NAME)
+    format!("{AGENT_DIR}/{}", layout::BIN_NAME)
 }
 
 /// What a container that only runs the agent's own subcommands asks for.
@@ -194,13 +193,13 @@ fn stage(cfg: &Config) -> Container {
         image: Some(cfg.agent_image.clone()),
         image_pull_policy: Some(cfg.pull_policy.clone()),
         command: Some(
-            [&agent_path(), "stage", "--work", WORK, "--tools", TOOLS]
+            [&agent_path(), "stage", "--work", WORK, "--tools", AGENT_DIR]
                 .map(String::from)
                 .to_vec(),
         ),
         security_context: Some(unprivileged()),
         resources: Some(helper_resources()),
-        volume_mounts: Some(vec![mount("work", WORK), mount("tools", TOOLS)]),
+        volume_mounts: Some(vec![mount("work", WORK), mount("tools", AGENT_DIR)]),
         ..Container::default()
     }
 }
@@ -219,7 +218,7 @@ fn build(cfg: &Config) -> Container {
         ]),
         security_context: Some(build_security()),
         resources: resources(cfg),
-        volume_mounts: Some(vec![mount("work", WORK), read_only("tools", TOOLS)]),
+        volume_mounts: Some(vec![mount("work", WORK), read_only("tools", AGENT_DIR)]),
         ..Container::default()
     }
 }

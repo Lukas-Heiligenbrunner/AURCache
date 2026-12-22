@@ -28,6 +28,7 @@ aurcache-worker-core = { path = "../aurcache-worker-core" }
 aurcache-worker-container = { path = "../aurcache-worker-container" }
 aurcache-build-agent = { path = "../aurcache-build-agent" }
 serde_json = { workspace = true }
+tar = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -46,9 +46,9 @@ several releases is each of their sections in turn, oldest first.
 
 This applies to the hybrid image's embedded worker and to any Docker worker,
 whether it comes from 0.5 or from 0.6. The Docker worker now runs each build
-with a build agent it puts in the build directory. The agent prepares the
-container as root, then runs makepkg as an unprivileged user. Packages that
-built before still build, but some things change:
+with a build agent that it puts into the build container. The agent prepares
+the container as root, then runs makepkg as an unprivileged user. Packages
+that built before still build, but some things change:
 
 - **Build code has no `sudo`.** The container has no capabilities beyond the
   few the agent needs, and it sets `no-new-privileges`. A PKGBUILD that runs
@@ -63,9 +63,6 @@ built before still build, but some things change:
   the chroot worker.
 - **Every build starts from a fresh tree.** The persistent build directory
   setting has no effect on this worker.
-- **`BUILD_ARTIFACT_DIR` must allow executing.** The agent is run from the
-  build directory, so one on a filesystem mounted `noexec` fails every build
-  as its container starts.
 - **Builds report what they used.** Each build reports its disk use, its VCS
   commits and, where the engine's cgroup allows it, its peak memory. An
   out-of-memory failure says so and names `MEMORY_LIMIT`.

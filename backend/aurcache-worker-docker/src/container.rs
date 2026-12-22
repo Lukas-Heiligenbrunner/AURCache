@@ -7,14 +7,20 @@
 //! directory, does the root step, and runs makepkg as an unprivileged user.
 //! See `design/in-progress/container-workers.md`, "The Docker worker on the
 //! agent".
+//!
+//! The agent goes into the container's own filesystem through the engine's
+//! archive API ([`agent_archive`]), not through the build directory: that
+//! directory can be on a host filesystem mounted `noexec`.
 
-use aurcache_build_agent::layout::{BIN_NAME, CAPABILITIES};
+use aurcache_build_agent::layout::{AGENT_DIR, BIN_NAME, CAPABILITIES};
 use aurcache_worker_container::arch::Platform;
 use bollard::models::{
     ContainerCreateBody, EndpointSettings, HealthConfig, HostConfig, NetworkingConfig,
 };
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::Tunables;
 use crate::network::NetworkPlan;
@@ -24,8 +30,6 @@ pub const WORK: &str = "/work";
 /// Where the build's own trees go: inside the container, so nothing the build
 /// user owns is left in a host directory.
 pub const SCRATCH: &str = "/var/lib/aurcache-build";
-/// The directory under the build directory the agent is copied into.
-pub const BIN_DIR: &str = "bin";
 
 /// `/dev/shm` when no memory limit is set. Docker's own default, 64 MiB, is
 /// too small for test suites that share memory between processes.
@@ -43,7 +47,43 @@ pub struct Build<'a> {
 /// The agent's path inside the container.
 #[must_use]
 pub fn agent() -> PathBuf {
-    Path::new(WORK).join(BIN_DIR).join(BIN_NAME)
+    Path::new(AGENT_DIR).join(BIN_NAME)
+}
+
+/// A tar archive of `agent` at [`agent()`], to extract at `/` in a created
+/// build container before it starts.
+///
+/// Each directory on the way and the agent are root's, mode 0755: the
+/// archive says so, whatever the worker's own file is. Blocking: call it
+/// off the async runtime.
+pub fn agent_archive(agent: &Path) -> io::Result<Vec<u8>> {
+    let mut file = File::open(agent)?;
+    let size = file.metadata()?.len();
+    let mut archive = tar::Builder::new(Vec::new());
+    let mut dir = PathBuf::new();
+    for component in Path::new(AGENT_DIR).components() {
+        if let Component::Normal(name) = component {
+            dir.push(name);
+            archive.append_data(&mut header(tar::EntryType::Directory, 0), &dir, io::empty())?;
+        }
+    }
+    archive.append_data(
+        &mut header(tar::EntryType::Regular, size),
+        dir.join(BIN_NAME),
+        &mut file,
+    )?;
+    archive.into_inner()
+}
+
+/// A header for an entry of root's, mode 0755.
+fn header(kind: tar::EntryType, size: u64) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(kind);
+    header.set_size(size);
+    header.set_mode(0o755);
+    header.set_uid(0);
+    header.set_gid(0);
+    header
 }
 
 /// The build container for `build`.
@@ -147,6 +187,8 @@ fn endpoint(network: &NetworkPlan) -> Option<NetworkingConfig> {
 mod tests {
     use super::*;
     use aurcache_worker_container::arch::platform;
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
 
     fn build_with(tunables: Tunables, network: &NetworkPlan) -> ContainerCreateBody {
         render(&Build {
@@ -220,13 +262,89 @@ mod tests {
         let body = rendered();
         assert_eq!(
             body.entrypoint.as_deref(),
-            Some(&["/work/bin/aurcache-build-agent".to_string()][..])
+            Some(&["/aurcache/bin/aurcache-build-agent".to_string()][..])
         );
         assert_eq!(
             body.cmd.as_deref(),
             Some(&["build", "--work", "/work"].map(String::from)[..])
         );
         assert_eq!(body.image.as_deref(), Some("builder:test"));
+    }
+
+    /// One entry in [`agent_archive`], for comparing.
+    #[derive(Debug, PartialEq)]
+    struct Entry {
+        path: String,
+        kind: tar::EntryType,
+        mode: u32,
+        uid: u64,
+        gid: u64,
+        content: Vec<u8>,
+    }
+
+    /// The archive puts the agent where the entrypoint names it, root's and
+    /// executable, with the directories on the way, whatever the worker's
+    /// own file is.
+    #[test]
+    fn the_archive_holds_the_agent_at_the_entrypoint() {
+        let scratch = tempfile::tempdir().unwrap();
+        let agent = scratch.path().join("agent");
+        std::fs::write(&agent, b"\x7fELF agent").unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let bytes = agent_archive(&agent).unwrap();
+        let mut archive = tar::Archive::new(&bytes[..]);
+        let entries: Vec<Entry> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let mut entry = entry.unwrap();
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).unwrap();
+                let header = entry.header();
+                Entry {
+                    path: entry.path().unwrap().display().to_string(),
+                    kind: header.entry_type(),
+                    mode: header.mode().unwrap(),
+                    uid: header.uid().unwrap(),
+                    gid: header.gid().unwrap(),
+                    content,
+                }
+            })
+            .collect();
+
+        let entry = |path: &str, kind, content: &[u8]| Entry {
+            path: path.to_string(),
+            kind,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            content: content.to_vec(),
+        };
+        assert_eq!(
+            entries,
+            [
+                entry("aurcache", tar::EntryType::Directory, b""),
+                entry("aurcache/bin", tar::EntryType::Directory, b""),
+                entry(
+                    "aurcache/bin/aurcache-build-agent",
+                    tar::EntryType::Regular,
+                    b"\x7fELF agent"
+                ),
+            ]
+        );
+        let entrypoint = rendered().entrypoint.unwrap();
+        assert_eq!(
+            Path::new("/").join(&entries[2].path),
+            Path::new(&entrypoint[0])
+        );
+    }
+
+    #[test]
+    fn a_missing_agent_is_an_error() {
+        let scratch = tempfile::tempdir().unwrap();
+        let error = agent_archive(&scratch.path().join("nowhere")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     /// Nothing is bound over `/etc`: root in the container writes it.

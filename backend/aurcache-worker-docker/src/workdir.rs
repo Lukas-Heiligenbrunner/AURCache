@@ -3,14 +3,15 @@
 //!
 //! ```text
 //! <dir>/            0755, this worker's; the agent takes it for root while it runs
-//!   bin/aurcache-build-agent   0755, a copy of this worker's agent
 //!   in/spec.json, in/source.tar.gz
 //!   pkg/            what the build made, collected for upload
 //!   out/report.json the agent's report, written last
 //! ```
+//!
+//! Nothing in it is executed, so it can be on a filesystem mounted `noexec`.
 
 use anyhow::{Context, Result};
-use aurcache_build_agent::layout::{BIN_NAME, OUT_DIR, REPORT_FILE, Work};
+use aurcache_build_agent::layout::{OUT_DIR, REPORT_FILE, Work};
 use aurcache_build_agent::report::{BuildReport, REPORT_LIMIT};
 use aurcache_build_agent::spec::BuildSpec;
 use aurcache_common::beneath;
@@ -20,8 +21,6 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
-
-use crate::container::BIN_DIR;
 
 /// What the agent left at `out/report.json`.
 #[derive(Debug, PartialEq)]
@@ -42,16 +41,9 @@ pub enum Removal {
     Left(String),
 }
 
-/// Make `dir` for a build: the agent's copy of itself, the spec and the
-/// source archive.
-pub fn prepare(dir: &Path, agent: &Path, spec: &BuildSpec, source: &[u8]) -> Result<()> {
+/// Make `dir` for a build: the spec and the source archive.
+pub fn prepare(dir: &Path, spec: &BuildSpec, source: &[u8]) -> Result<()> {
     make_dir(dir)?;
-    let bin = dir.join(BIN_DIR);
-    make_dir(&bin)?;
-    let copy = bin.join(BIN_NAME);
-    fs::copy(agent, &copy)
-        .with_context(|| format!("copying the build agent from {}", agent.display()))?;
-    set_mode(&copy, 0o755)?;
     input::write(dir, spec, source)
 }
 
@@ -140,37 +132,18 @@ mod tests {
     }
 
     #[test]
-    fn prepare_lays_out_the_agent_and_the_inputs() {
+    fn prepare_lays_out_the_inputs() {
         let scratch = tempfile::tempdir().unwrap();
-        let agent = scratch.path().join("agent");
-        fs::write(&agent, b"#!/bin/true\n").unwrap();
-        set_mode(&agent, 0o700).unwrap();
         let dir = scratch.path().join("7");
 
-        prepare(&dir, &agent, &spec(), b"source").unwrap();
+        prepare(&dir, &spec(), b"source").unwrap();
 
         assert_eq!(mode(&dir), 0o755);
-        assert_eq!(mode(&dir.join("bin")), 0o755);
-        let copy = dir.join("bin").join(BIN_NAME);
-        assert_eq!(fs::read(&copy).unwrap(), b"#!/bin/true\n");
-        assert_eq!(mode(&copy), 0o755);
+        assert!(!dir.join("bin").exists());
         let work = Work::new(&dir);
         assert_eq!(fs::read(work.source()).unwrap(), b"source");
         let written: BuildSpec = serde_json::from_slice(&fs::read(work.spec()).unwrap()).unwrap();
         assert_eq!(written, spec());
-    }
-
-    #[test]
-    fn a_missing_agent_is_an_error_naming_it() {
-        let scratch = tempfile::tempdir().unwrap();
-        let error = prepare(
-            &scratch.path().join("7"),
-            &scratch.path().join("nowhere"),
-            &spec(),
-            b"",
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("nowhere"), "{error:#}");
     }
 
     #[test]
