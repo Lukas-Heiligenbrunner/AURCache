@@ -5,6 +5,7 @@
 //! the caller's wrapper.
 
 use anyhow::{Context, Result};
+use aurcache_common::api::activity::Severity;
 use aurcache_common::worker::{BuildOutcome, CompleteReport, JobDescriptor};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,9 +21,9 @@ use aurcache_worker_core::{artifacts, report};
 
 use crate::build::{self, Access, BindMount};
 use crate::build_deps;
-use crate::build_firewall::{self, BuildNetwork};
+use crate::build_firewall::{self, BuildNetwork, Claim, Opened};
 use crate::cache::Cache;
-use crate::cgroup::Hierarchy;
+use crate::cgroup::{self, BuildCgroup, BuildLimits, Dropped, Hierarchy, Scope};
 use crate::chroots::Lease;
 use crate::config::Config;
 use crate::credentials::{self, StagedCredential};
@@ -843,6 +844,49 @@ struct BuildExecution {
     total_ooms_before: Option<u64>,
 }
 
+/// The cgroup for one build, with those of `limits` that can be applied. The
+/// build runs without the others, and without the totals that `hierarchy`
+/// could not apply; its log says so, and the worker's log names its own
+/// limits that it runs without.
+///
+/// # Errors
+/// When the cgroup itself cannot be made.
+async fn create_cgroup(
+    hierarchy: &Hierarchy,
+    client: &WorkerClient,
+    build_id: i32,
+    limits: &BuildLimits,
+) -> Result<BuildCgroup> {
+    let created = hierarchy
+        .for_build(build_id, limits)
+        .context("creating the build's cgroup")?;
+    if !created.dropped.is_empty() {
+        tracing::warn!(
+            "build {build_id} runs without {}. {} See {}",
+            cgroup::describe_missing(Scope::Build, &created.dropped),
+            cgroup::CGROUP_FIX,
+            cgroup::LIMITS_LINK
+        );
+    }
+    // The worker's log said so when the totals did not apply.
+    for line in missing_limit_lines(&created.dropped, &hierarchy.missing_totals()) {
+        log(client, build_id, &line).await;
+    }
+    Ok(created.cgroup)
+}
+
+/// The lines that a build's log gets about the limits that it runs without:
+/// its own that were `dropped`, then the totals that are missing.
+fn missing_limit_lines<'a>(
+    dropped: &'a [Dropped],
+    missing_totals: &'a [Dropped],
+) -> impl Iterator<Item = String> + 'a {
+    [(Scope::Build, dropped), (Scope::Total, missing_totals)]
+        .into_iter()
+        .filter(|(_, missing)| !missing.is_empty())
+        .map(|(scope, missing)| cgroup::build_log_line(&cgroup::describe_missing(scope, missing)))
+}
+
 /// Give the build its cgroup and network rules, run its processes there
 /// ([`run_in_cgroup`]), and say in its log what the rules refused it, however
 /// the run ended.
@@ -860,30 +904,26 @@ async fn execute_build_process(
     // accounted to it, and `memory.peak` is the whole tree's high-water mark.
     //
     // A hierarchy the worker could not prepare means no figure, never a failed
-    // build: this measures the work, it does not do it -- unless limits are
-    // configured, which are enforced here or not at all, and a build does not
-    // run without the limits its operator set.
+    // build: this measures the work, it does not do it. Limits are best
+    // effort too: a build runs without those that cannot be applied.
     let limits = &ctx.cfg.tunables.build_limits;
-    if ctx.cgroups.is_none()
-        && !(limits.is_empty() && ctx.cfg.tunables.total_build_limits.is_empty())
-    {
-        anyhow::bail!(
-            "build resource limits (WORKER_BUILD_* or WORKER_TOTAL_BUILD_*) are set, but \
-             this worker has no cgroup to enforce them in (see the worker's startup log)"
-        );
-    }
-    let build_cgroup = ctx
-        .cgroups
-        .map(|h| h.for_build(build_id, limits))
-        .transpose()
-        .context("applying the build's resource limits")?;
+    let build_cgroup = match ctx.cgroups {
+        Some(hierarchy) => Some(create_cgroup(hierarchy, client, build_id, limits).await?),
+        None => {
+            if !(limits.is_empty() && ctx.cfg.tunables.total_build_limits.is_empty()) {
+                let what = "its resource limits: there is no cgroup per build to enforce them in";
+                log(client, build_id, &cgroup::build_log_line(what)).await;
+            }
+            None
+        }
+    };
     // The total's OOM count is cumulative over every build; what this build
     // needs is whether it moved while it ran.
     let total_ooms_before = ctx.cgroups.and_then(Hierarchy::total_ooms);
     // Once the cgroup that the rules match exists, and before anything runs
     // in it: the PKGBUILD's first code runs in it below, reading its
-    // dependencies. A build whose rules cannot be loaded does not run.
-    let network = ctx
+    // dependencies.
+    let opened = ctx
         .network
         .open(
             build_id,
@@ -896,16 +936,33 @@ async fn execute_build_process(
         )
         .await
         .context("putting the build's network rules in place")?;
-    if let Some(rules) = &network {
-        for skipped in rules.skipped() {
-            log(
-                client,
-                build_id,
-                &format!("[worker] network: not allowing {skipped}\n"),
-            )
-            .await;
+    let network = match opened {
+        Opened::Off => None,
+        Opened::Enforced(rules) => {
+            for skipped in rules.skipped() {
+                log(
+                    client,
+                    build_id,
+                    &format!("[worker] network: not allowing {skipped}\n"),
+                )
+                .await;
+            }
+            Some(rules)
         }
-    }
+        Opened::Unprotected(cause) => {
+            log(client, build_id, &cause.build_log_line()).await;
+            // Not about this build: the worker's page shows it.
+            if ctx.network.claim_report(&cause).await == Claim::Claimed
+                && let Err(e) = client
+                    .report_problem(Severity::Warning, None, &cause.warning())
+                    .await
+            {
+                tracing::debug!("worker warning report failed: {e}");
+                ctx.network.release_report(&cause).await;
+            }
+            None
+        }
+    };
     // From the first PKGBUILD code the build runs, so its timeout covers
     // the read of its dependencies as well.
     let watch = claimed.watch();
@@ -1420,6 +1477,31 @@ mod tests {
         let mounted = agent_bind(agent).is_some();
         assert_eq!(exported, mounted, "{conf}");
         exported
+    }
+
+    /// A build's log gets a line for its own limits that it runs without,
+    /// then one for the totals that are missing, and none when nothing is.
+    #[test]
+    fn a_builds_log_names_the_limits_that_it_runs_without() {
+        let dropped = |limit| Dropped {
+            limit,
+            error: "Permission denied".to_string(),
+        };
+        let own = [dropped(cgroup::Limit::Cpu)];
+        let totals = [dropped(cgroup::Limit::Swap)];
+        let lines: Vec<String> = missing_limit_lines(&own, &totals).collect();
+        assert_eq!(
+            lines,
+            [
+                cgroup::build_log_line("its CPU limit (Permission denied)"),
+                cgroup::build_log_line("the total swap limit (Permission denied)"),
+            ]
+        );
+        assert_eq!(
+            missing_limit_lines(&[], &totals).collect::<Vec<_>>(),
+            lines[1..]
+        );
+        assert_eq!(missing_limit_lines(&[], &[]).count(), 0);
     }
 
     /// A build gets the default agent unless its job names another key, and

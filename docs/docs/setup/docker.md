@@ -93,8 +93,9 @@ The worker also runs in the host's cgroup namespace (`cgroup: host`,
 policy](../workers/split-chroot.md#what-builds-can-reach-on-the-network)
 matches each build by its cgroup, and a kernel older than 6.11, or a stable
 kernel without the fix, cannot match from a container's own cgroup namespace;
-the worker then takes no builds. A privileged container gains nothing from it
-that it could not take anyway; the build user reading a package's
+builds then run without the policy, and the worker warns. A privileged
+container gains nothing from it that it could not take anyway; the build
+user reading a package's
 `.SRCINFO` can see the host's whole cgroup tree, its services' names and
 memory figures, as it can on a native install.
 

@@ -22,9 +22,9 @@
 //!
 //! Names are resolved, and the host's links read, as each build starts. The
 //! server's hosts are resolved, and the links read, at startup too, which
-//! must succeed, and builds only add to what they make local, so a failed
-//! lookup never reopens anything. Refusals are a reset or an ICMP error,
-//! recorded for the build's log.
+//! must succeed for the policy to be in place, and builds only add to what
+//! they make local, so a failed lookup never reopens anything. Refusals are a
+//! reset or an ICMP error, recorded for the build's log.
 //!
 //! ## Which processes are a build's
 //!
@@ -32,7 +32,11 @@
 //! so `socket cgroupv2` matches every socket it opens, root's included, and
 //! none of the worker's. The patched `makechrootpkg` rules out what a socket
 //! match cannot see: raw frames, and sockets that the kernel opens for a
-//! mount. A worker that cannot match builds by cgroup takes none.
+//! mount.
+//!
+//! Where the policy cannot be applied ([`Cause`]), builds run without it and
+//! the worker says why and how to fix it, unless `WORKER_BUILD_FIREWALL` is
+//! `required` ([`Mode`]): then the worker takes no builds.
 //!
 //! ## Layout
 //!
@@ -46,9 +50,13 @@
 //! listeners. Marks are build ids, so workers of different servers need
 //! network namespaces of their own.
 //!
-//! `WORKER_BUILD_FIREWALL=0` installs none of this, and removes the table.
+//! `WORKER_BUILD_FIREWALL=0` installs none of this, and removes the table, as
+//! a worker that falls back to builds without the policy does.
 
+mod fallback;
 mod local;
+
+pub use fallback::{Cause, FIX_LINK, MODE_ENV, Mode, RETRY_EVERY, UnknownMode};
 
 use anyhow::{Context, Result};
 use aurcache_worker_core::repo::Endpoint;
@@ -60,12 +68,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cgroup::{BuildCgroup, CgroupName, Hierarchy};
-
-/// Environment switch that disables the policy; see the module docs.
-const DISABLE_ENV: &str = "WORKER_BUILD_FIREWALL";
 
 /// A build's packet to a local address carries a mark ([`Table::mark`]). This
 /// is its top byte, and the rest names the build. Only those packets are
@@ -76,19 +81,6 @@ const MARK_MASK: u32 = 0xff00_0000;
 /// How many refused destinations a build records. Past that, refusals still
 /// happen; they are only no longer listed.
 const REFUSALS_RECORDED: u32 = 1024;
-
-/// Whether the operator disabled the policy.
-#[must_use]
-pub fn disabled() -> bool {
-    matches!(
-        std::env::var(DISABLE_ENV)
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "0" | "false" | "no" | "off"
-    )
-}
 
 /// The nftables table one worker owns.
 ///
@@ -670,11 +662,11 @@ impl ServerHosts {
 ///
 /// # Errors
 /// When one does not resolve.
-fn server_addrs(server: &ServerHosts) -> Result<Vec<IpAddr>> {
+fn server_addrs(server: &ServerHosts) -> Result<Vec<IpAddr>, Cause> {
     let mut addrs = Vec::new();
     for host in server.each() {
         let found = lookup(&host.host, host.port)
-            .with_context(|| format!("resolving the server's host {}", host.host))?;
+            .map_err(|e| Cause::ServerUnresolved(format!("{}: {e}", host.host)))?;
         addrs.extend(found.iter().map(SocketAddr::ip));
     }
     addrs.sort_unstable();
@@ -684,6 +676,7 @@ fn server_addrs(server: &ServerHosts) -> Result<Vec<IpAddr>> {
 
 /// What a build's policy is made from, besides the server's hosts, before any
 /// name is resolved.
+#[derive(Clone)]
 pub struct Inputs {
     /// Local destinations that every build on this worker may reach
     /// (`WORKER_BUILD_ALLOW`).
@@ -700,6 +693,8 @@ struct Resolved {
     /// The addresses that the server's hosts resolve to: the repository's, and
     /// the worker protocol's.
     server: Vec<IpAddr>,
+    /// The prefixes of the host's links, as read for this build.
+    links: Vec<IpNet>,
     /// Allowlist entries whose names did not resolve, already explained.
     skipped: Vec<String>,
 }
@@ -777,13 +772,100 @@ fn resolve(server: &ServerHosts, inputs: &Inputs) -> Result<Resolved> {
             allowed,
         },
         server: server_addrs,
+        links: Vec::new(),
         skipped,
     })
 }
 
+/// Why `nft` did not do what it was asked. The text is what it, or `sudo`,
+/// said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NftError {
+    /// There is no `sudo` to run `nft` with.
+    NoSudo(String),
+    /// `nft` could not be run.
+    Missing(String),
+    /// It may not change the ruleset.
+    Denied(String),
+    /// `sudo` cannot become root: the kernel ignores its setuid bit, under
+    /// no-new-privileges or on a filesystem mounted `nosuid`.
+    SetuidIgnored(String),
+    /// The kernel gives it no nftables: no `nf_tables`, or a netlink that
+    /// qemu user-mode emulation does not carry.
+    Unsupported(String),
+    /// It refused the script, or failed some other way.
+    Failed(String),
+}
+
+impl NftError {
+    /// What a failed `sudo -n nft` printed on its standard error, sorted by
+    /// what the operator can do about it. In English: [`nft`] runs both
+    /// under `LC_ALL=C`.
+    #[must_use]
+    pub fn classify(stderr: &str) -> Self {
+        // Sudo prints this in a container without `CAP_SYS_RESOURCE`, and
+        // goes on: it says nothing about what failed.
+        let stderr = stderr
+            .lines()
+            .filter(|line| !line.contains("setrlimit(RLIMIT_CORE)"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        let said = |words: &[&str]| words.iter().any(|w| stderr.contains(w));
+        if said(&["command not found"]) {
+            Self::Missing(stderr)
+        } else if said(&["\"no new privileges\" flag is set", "'nosuid' option"]) {
+            Self::SetuidIgnored(stderr)
+        } else if said(&[
+            "a password is required",
+            "is not allowed to",
+            "Operation not permitted",
+            "Permission denied",
+        ]) {
+            Self::Denied(stderr)
+        } else if said(&[
+            "Protocol not supported",
+            "Address family not supported",
+            "Function not implemented",
+        ]) {
+            Self::Unsupported(stderr)
+        } else {
+            Self::Failed(stderr)
+        }
+    }
+
+    /// Whether `nft` reached nftables, where a table of this worker's can be.
+    /// One that is missing, has no nftables or may not change the ruleset
+    /// could not have made a table either.
+    const fn reached_nftables(&self) -> bool {
+        matches!(self, Self::Failed(_))
+    }
+}
+
+impl std::fmt::Display for NftError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoSudo(e) => f.write_str(e),
+            Self::Missing(e)
+            | Self::Denied(e)
+            | Self::SetuidIgnored(e)
+            | Self::Unsupported(e)
+            | Self::Failed(e) => write!(f, "nft: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for NftError {}
+
 /// Run `nft` as root, with `script` on its standard input when there is one.
-fn nft(args: &[&str], script: Option<&str>) -> Result<String> {
+fn nft(args: &[&str], script: Option<&str>) -> Result<String, NftError> {
+    let io = |what: &str, e: std::io::Error| NftError::Failed(format!("{what}: {e}"));
     let mut child = Command::new("sudo")
+        // English messages, which `NftError::classify` reads, from sudo and
+        // from nft: sudo keeps an `LC_*` value without `/` or `%` for the
+        // command it runs.
+        .env("LC_ALL", "C")
         .arg("-n")
         .arg("nft")
         .args(args)
@@ -795,21 +877,23 @@ fn nft(args: &[&str], script: Option<&str>) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("running sudo nft")?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => NftError::NoSudo(format!("sudo: {e}")),
+            _ => io("running sudo nft", e),
+        })?;
     if let Some(script) = script
         && let Some(mut stdin) = child.stdin.take()
     {
         stdin
             .write_all(script.as_bytes())
-            .context("writing to nft")?;
+            .map_err(|e| io("writing to nft", e))?;
     }
-    let output = child.wait_with_output().context("waiting for nft")?;
-    anyhow::ensure!(
-        output.status.success(),
-        "nft {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    let output = child
+        .wait_with_output()
+        .map_err(|e| io("waiting for nft", e))?;
+    if !output.status.success() {
+        return Err(NftError::classify(&String::from_utf8_lossy(&output.stderr)));
+    }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
@@ -819,9 +903,23 @@ fn nft(args: &[&str], script: Option<&str>) -> Result<String> {
 /// first had already merged, and fail whole.
 static LOAD: Mutex<()> = Mutex::new(());
 
-fn load(script: &str) -> Result<()> {
+fn load(script: &str) -> Result<(), NftError> {
     let _held = LOAD.lock().unwrap_or_else(PoisonError::into_inner);
     nft(&["-f", "-"], Some(script)).map(drop)
+}
+
+/// Remove this worker's table, if there is one.
+fn remove_table(table: &Table) -> Result<(), NftError> {
+    load(&format!(
+        "add table inet {table}\ndelete table inet {table}\n"
+    ))
+}
+
+/// Whether this worker's table is in the ruleset.
+fn is_listed(table: &Table) -> Result<bool, NftError> {
+    let listed = nft(&["list", "tables", "inet"], None)?;
+    let line = format!("table inet {table}");
+    Ok(listed.lines().any(|l| l.trim() == line))
 }
 
 fn listing(table: &Table) -> Result<serde_json::Value> {
@@ -839,102 +937,397 @@ fn remove(table: &Table, build_id: i32) -> Result<Vec<Refusal>> {
     Ok(found.refused)
 }
 
-/// The policy in force on this worker.
-pub enum BuildNetwork {
+/// Where the policy stands on this worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
     /// `WORKER_BUILD_FIREWALL=0`: builds reach whatever the worker can.
-    Unrestricted,
+    Off,
     /// The baseline is in place, and each build gets its own rules.
-    Enforced(Firewall),
-    /// The policy could not be put in place, for this reason: the worker
-    /// takes no builds, and refuses any it holds.
-    Unavailable(String),
+    Enforced,
+    /// The policy cannot be applied, and builds run without it.
+    Unprotected(Cause),
+    /// The worker takes no builds, and refuses any it holds: the policy
+    /// cannot be applied and `WORKER_BUILD_FIREWALL=required`, or the worker
+    /// could not remove a table that would hold builds without their rules.
+    Declining(Cause),
 }
 
-/// The worker's table, its baseline in place on the builds' cgroup.
-pub struct Firewall {
+impl Status {
+    /// Whether `other` is this status, for a cause of the same kind.
+    fn is_like(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unprotected(a), Self::Unprotected(b))
+            | (Self::Declining(a), Self::Declining(b)) => a.is_like(b),
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+}
+
+/// The status of a worker in `mode` where the policy cannot be applied for
+/// `cause`, before a worker in auto mode removes its table.
+fn status_without(mode: Mode, cause: Cause) -> Status {
+    match mode {
+        Mode::Off => Status::Off,
+        Mode::Auto => Status::Unprotected(cause),
+        Mode::Required => Status::Declining(cause),
+    }
+}
+
+/// The status of a worker in auto mode, without the policy for `cause`,
+/// once it tried to remove its table (`removal`).
+///
+/// A table that cannot be removed would still refuse builds their
+/// repository, so the worker then takes none.
+fn after_removal(table: &Table, cause: Cause, removal: Result<(), NftError>) -> Status {
+    match removal {
+        Err(e) if e.reached_nftables() => {
+            tracing::warn!(
+                "the build network policy cannot be applied: {}",
+                cause.explained()
+            );
+            Status::Declining(Cause::TableNotRemoved {
+                table: table.name().to_string(),
+                error: e.to_string(),
+            })
+        }
+        Ok(()) | Err(_) => Status::Unprotected(cause),
+    }
+}
+
+/// The status of a worker in `mode` where the policy cannot be applied for
+/// `cause`. In auto mode the worker removes its table, so that its baseline
+/// holds no build. Blocking.
+fn fall_back(mode: Mode, table: &Table, cause: Cause) -> Status {
+    match status_without(mode, cause) {
+        Status::Unprotected(cause) => after_removal(table, cause, remove_table(table)),
+        status => status,
+    }
+}
+
+/// Put the policy in place, or fall back as `mode` asks. Blocking.
+fn place(mode: Mode, table: &Table, cgroups: Option<&Hierarchy>, server: &ServerHosts) -> Status {
+    match put_in_place(table, cgroups, server) {
+        Ok(()) => Status::Enforced,
+        Err(cause) => fall_back(mode, table, cause),
+    }
+}
+
+/// What one build got from [`BuildNetwork::open`].
+pub enum Opened {
+    /// The policy is off by choice.
+    Off,
+    /// The build's rules are in place.
+    Enforced(BuildRules),
+    /// The build runs without the policy, for this cause.
+    Unprotected(Cause),
+}
+
+impl Opened {
+    /// The build's rules, when the policy holds it.
+    #[must_use]
+    pub fn rules(self) -> Option<BuildRules> {
+        match self {
+            Self::Enforced(rules) => Some(rules),
+            Self::Off | Self::Unprotected(_) => None,
+        }
+    }
+}
+
+/// Who tells the server about the cause of a build without the policy
+/// ([`BuildNetwork::claim_report`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// This build: no other build has told the server, or is telling it,
+    /// since the status last changed.
+    Claimed,
+    /// Another build, or nobody: the status changed since this build opened.
+    Taken,
+}
+
+/// The build network policy of this worker.
+pub struct BuildNetwork {
+    mode: Mode,
     table: Table,
+    /// Where builds run, to put the policy in place again after a transient
+    /// cause.
+    cgroups: Option<Hierarchy>,
     server: ServerHosts,
+    /// Held while a status is read and acted on, which includes every change
+    /// to the table but a build's rules being removed: one build's reading
+    /// and what it does on it never interleave with another's. Never held
+    /// while a build's names resolve.
+    state: Arc<tokio::sync::Mutex<State>>,
+}
+
+/// The status, and what goes with it.
+#[derive(Debug, PartialEq, Eq)]
+struct State {
+    status: Status,
+    /// Whether a build told the server the cause of the status, or claimed
+    /// to.
+    is_reported: bool,
+}
+
+impl State {
+    const fn new(status: Status) -> Self {
+        Self {
+            status,
+            is_reported: false,
+        }
+    }
+
+    /// Set the status, and say so when it changed. A cause of the kind
+    /// recorded already, whose text may differ from one attempt to the next,
+    /// changes nothing.
+    fn record(&mut self, status: Status) {
+        if self.status.is_like(&status) {
+            return;
+        }
+        say(&status);
+        *self = Self::new(status);
+    }
+
+    /// Whether the status is a build without the policy, for a cause like
+    /// `cause`.
+    fn is_unprotected_for(&self, cause: &Cause) -> bool {
+        matches!(&self.status, Status::Unprotected(c) if c.is_like(cause))
+    }
+
+    /// What a build gets while the policy is not enforced; `None` while it
+    /// is.
+    fn unenforced(&self) -> Option<Result<Opened>> {
+        Some(match &self.status {
+            Status::Enforced => return None,
+            Status::Off => Ok(Opened::Off),
+            Status::Declining(cause) => Err(anyhow::anyhow!("{}", cause.refusal())),
+            Status::Unprotected(cause) => Ok(Opened::Unprotected(cause.clone())),
+        })
+    }
 }
 
 impl BuildNetwork {
-    /// Why this worker can take no build, when the policy could not be put
-    /// in place.
-    #[must_use]
-    pub fn unavailable_reason(&self) -> Option<&str> {
-        match self {
-            Self::Unavailable(reason) => Some(reason),
-            Self::Unrestricted | Self::Enforced(_) => None,
+    pub async fn status(&self) -> Status {
+        self.state.lock().await.status.clone()
+    }
+
+    /// Why this worker takes no builds, when it cannot apply the policy and
+    /// requires it, or could not remove its table.
+    pub async fn declining_reason(&self) -> Option<String> {
+        match self.status().await {
+            Status::Declining(cause) => Some(cause.refusal()),
+            Status::Off | Status::Enforced | Status::Unprotected(_) => None,
         }
     }
 
     /// Make `table` afresh with the baseline on the builds under `cgroups`
-    /// and the `server`'s addresses, at startup. Blocking.
+    /// and the `server`'s addresses, at startup, as `mode` asks. Blocking.
     #[must_use]
-    pub fn install(table: Table, cgroups: Option<&Hierarchy>, server: ServerHosts) -> Self {
-        if disabled() {
-            // A `builds/` that outlived the last run is still matched by it.
-            let removal = format!("add table inet {table}\ndelete table inet {table}\n");
-            if let Err(e) = load(&removal) {
-                tracing::debug!("no build network table removed: {e:#}");
+    pub fn install(
+        mode: Mode,
+        table: Table,
+        cgroups: Option<&Hierarchy>,
+        server: ServerHosts,
+    ) -> Self {
+        let state = match mode {
+            Mode::Off => {
+                // A `builds/` that outlived the last run is still matched by it.
+                match remove_table(&table) {
+                    Err(e) if e.reached_nftables() => {
+                        let cause = Cause::TableNotRemoved {
+                            table: table.name().to_string(),
+                            error: e.to_string(),
+                        };
+                        tracing::warn!("{}", cause.explained());
+                    }
+                    Ok(()) | Err(_) => {}
+                }
+                tracing::warn!("{}", fallback::OFF_WARNING);
+                State::new(Status::Off)
             }
-            tracing::warn!(
-                "{DISABLE_ENV} is off: builds can reach the server's API and worker \
-                 protocol, and the worker's local network"
-            );
-            return Self::Unrestricted;
+            Mode::Auto | Mode::Required => {
+                let status = place(mode, &table, cgroups, &server);
+                match &status {
+                    Status::Enforced => tracing::info!(
+                        "Build network policy in place (table inet {table}): builds are \
+                         matched by their cgroup"
+                    ),
+                    status => say(status),
+                }
+                State::new(status)
+            }
+        };
+        Self {
+            mode,
+            table,
+            cgroups: cgroups.cloned(),
+            server,
+            state: Arc::new(tokio::sync::Mutex::new(state)),
         }
-        match put_in_place(&table, cgroups, &server) {
-            Ok(()) => {
-                tracing::info!(
-                    "Build network policy in place (table inet {table}): builds are \
-                     matched by their cgroup"
-                );
-                Self::Enforced(Firewall { table, server })
-            }
+    }
+
+    /// Try again to put the policy in place, when it could not be for a
+    /// cause that can go away by itself. Only while no build runs: the
+    /// baseline would hold a running build without its own rules, which let
+    /// it reach its repository and its own listeners.
+    pub async fn retry(&self) {
+        let mut state = self.state.lock().await;
+        let cause = match &state.status {
+            Status::Unprotected(cause) | Status::Declining(cause) if cause.is_transient() => cause,
+            _ => return,
+        };
+        tracing::debug!("putting the build network policy in place again: {cause}");
+        let (mode, table, cgroups, server) = (
+            self.mode,
+            self.table.clone(),
+            self.cgroups.clone(),
+            self.server.clone(),
+        );
+        let placed =
+            tokio::task::spawn_blocking(move || place(mode, &table, cgroups.as_ref(), &server))
+                .await;
+        match placed {
+            Ok(placed) => state.record(placed),
             Err(e) => {
-                let reason = format!(
-                    "the build network policy could not be put in place ({e:#}); setting \
-                     {DISABLE_ENV}=0 builds without it, open to the server's API and \
-                     worker protocol and to the local network"
-                );
-                tracing::error!("{reason}; this worker takes no builds");
-                Self::Unavailable(reason)
+                tracing::warn!("the task putting the build network policy in place died: {e}");
             }
         }
     }
 
+    /// Claim the report of `cause` to the server, so that the builds that
+    /// open meanwhile and after do not send it too.
+    pub async fn claim_report(&self, cause: &Cause) -> Claim {
+        let mut state = self.state.lock().await;
+        if !state.is_unprotected_for(cause) || state.is_reported {
+            return Claim::Taken;
+        }
+        state.is_reported = true;
+        Claim::Claimed
+    }
+
+    /// Give back the claim on the report of `cause`, which did not go
+    /// through, so that the next build sends it.
+    pub async fn release_report(&self, cause: &Cause) {
+        let mut state = self.state.lock().await;
+        if state.is_unprotected_for(cause) {
+            state.is_reported = false;
+        }
+    }
+
     /// Put one build's rules in place, after its cgroup exists and before it
-    /// starts. `None` when there is no policy to apply.
+    /// starts.
+    ///
+    /// When they do not load because the table is gone, as after a firewall
+    /// reload that ran `flush ruleset`, a worker in auto mode runs that build
+    /// and the next ones without the policy, and one that requires it takes
+    /// no more builds.
+    ///
+    /// The names resolve, and the rules load, in a task that runs to the end
+    /// even if this future is dropped: rules that it loads for a cancelled
+    /// build come back in the guard that removes them, and are dropped.
     ///
     /// # Errors
-    /// When they cannot be, the build must not run: the baseline alone
-    /// refuses the repository pacman needs, and leaves out the build's own
-    /// listeners and its record of refusals.
+    /// When the policy is required and cannot be applied, or the rules do not
+    /// load into a table that is there, the build must not run: the baseline
+    /// alone refuses the repository pacman needs, and leaves out the build's
+    /// own listeners and its record of refusals.
     pub async fn open(
         &self,
         build_id: i32,
         cgroup: Option<&BuildCgroup>,
         inputs: Inputs,
-    ) -> Result<Option<BuildRules>> {
-        let firewall = match self {
-            Self::Unrestricted => return Ok(None),
-            Self::Unavailable(reason) => anyhow::bail!("{reason}"),
-            Self::Enforced(firewall) => firewall,
-        };
+    ) -> Result<Opened> {
+        if let Some(opened) = self.state.lock().await.unenforced() {
+            return opened;
+        }
+        // An enforced policy has the builds' cgroup, which nftables can name.
         let cgroup = cgroup
             .and_then(BuildCgroup::name)
             .context("the build has no cgroup to match its network rules on")?;
-        let table = firewall.table.clone();
-        let server = firewall.server.clone();
-        tokio::task::spawn_blocking(move || load_build(table, build_id, &cgroup, &server, &inputs))
-            .await
-            .context("the network rules' task died")?
-            .map(Some)
+        let build = Build {
+            id: build_id,
+            cgroup,
+            mode: self.mode,
+            table: self.table.clone(),
+        };
+        let (state, server) = (Arc::clone(&self.state), self.server.clone());
+        tokio::task::spawn_blocking(move || {
+            // Without the lock: a lookup can take seconds.
+            let resolved = resolve_build(build.id, &server, &inputs)?;
+            let mut state = state.blocking_lock();
+            // The status may have changed while the names resolved.
+            if let Some(opened) = state.unenforced() {
+                return opened;
+            }
+            build.load_rules(&mut state, &resolved)
+        })
+        .await
+        .context("the network rules' task died")?
     }
 }
 
-/// Resolve one build's policy, read the host's links, and load its rules.
-/// Blocking.
+/// Say what `status` means for builds, in the worker's log.
+fn say(status: &Status) {
+    match status {
+        Status::Off => {}
+        Status::Enforced => tracing::info!("Build network policy in place again"),
+        Status::Unprotected(cause) => tracing::warn!("{}", cause.warning()),
+        Status::Declining(cause) => {
+            tracing::error!("This worker takes no builds: {}", cause.refusal());
+        }
+    }
+}
+
+/// Resolve one build's policy, and read the host's links. Blocking: DNS.
+///
+/// # Errors
+/// When the build's `pacman.conf` cannot be read.
+fn resolve_build(build_id: i32, server: &ServerHosts, inputs: &Inputs) -> Result<Resolved> {
+    // What startup read is in the sets already: this only adds to it.
+    let links = local::links().unwrap_or_else(|e| {
+        tracing::warn!("build {build_id} is refused only the links read at startup: {e:#}");
+        Vec::new()
+    });
+    let mut resolved = resolve(server, inputs)?;
+    resolved.links = links;
+    Ok(resolved)
+}
+
+/// One build whose rules go in place.
+struct Build {
+    id: i32,
+    cgroup: CgroupName,
+    mode: Mode,
+    table: Table,
+}
+
+impl Build {
+    /// Load the build's rules, with its policy `resolved`, under the lock of
+    /// `state`, which a table found gone changes. Blocking.
+    ///
+    /// # Errors
+    /// When they do not load into a table that is there, or the table is gone
+    /// and the policy is required.
+    fn load_rules(self, state: &mut State, resolved: &Resolved) -> Result<Opened> {
+        let e = match load_build(self.table.clone(), self.id, &self.cgroup, resolved) {
+            Ok(rules) => return Ok(Opened::Enforced(rules)),
+            Err(e) => e,
+        };
+        if !matches!(is_listed(&self.table), Ok(false)) {
+            return Err(e);
+        }
+        let cause = Cause::TableRemoved(self.table.name().to_string());
+        // The policy was enforced, so the mode is auto or required.
+        if self.mode == Mode::Required {
+            state.record(Status::Declining(cause.clone()));
+            return Err(e.context(cause.refusal()));
+        }
+        tracing::warn!("build {}'s network rules did not load: {e:#}", self.id);
+        state.record(Status::Unprotected(cause.clone()));
+        Ok(Opened::Unprotected(cause))
+    }
+}
+
+/// Load one build's rules, its policy `resolved`. Blocking.
 ///
 /// They come back in the guard that removes them, so a build cancelled
 /// meanwhile still has them removed when this result is dropped.
@@ -942,63 +1335,55 @@ fn load_build(
     table: Table,
     build_id: i32,
     cgroup: &CgroupName,
-    server: &ServerHosts,
-    inputs: &Inputs,
+    resolved: &Resolved,
 ) -> Result<BuildRules> {
-    let resolved = resolve(server, inputs)?;
-    // What startup read is in the sets already: this only adds to it.
-    let links = local::links().unwrap_or_else(|e| {
-        tracing::warn!("build {build_id} is refused only the links read at startup: {e:#}");
-        Vec::new()
-    });
     // A chain left by an earlier attempt under the same id.
     let _ = remove(&table, build_id);
-    let script = local_script(&table, &links, &resolved.server)
+    let script = local_script(&table, &resolved.links, &resolved.server)
         + &build_script(&table, build_id, cgroup, &resolved.policy);
     load(&script).context("loading the build's network rules")?;
     Ok(BuildRules {
         table,
         build_id,
-        skipped: resolved.skipped,
+        skipped: resolved.skipped.clone(),
         open: true,
     })
 }
 
 /// Make the table afresh, and check that it holds a process in the builds'
-/// cgroup.
+/// cgroup. Blocking.
 ///
 /// # Errors
-/// With why, when builds cannot be matched by their cgroup here, the
-/// server's hosts do not resolve, or the host's links cannot be read.
-fn put_in_place(table: &Table, cgroups: Option<&Hierarchy>, server: &ServerHosts) -> Result<()> {
-    let hierarchy = cgroups.context(
-        "builds cannot be matched by their cgroup: there is no cgroup per build (a \
-         container needs `privileged`, a native install `Delegate=yes` on its unit)",
-    )?;
-    let builds = hierarchy.builds_name().with_context(|| {
-        format!(
-            "builds cannot be matched by their cgroup: nftables cannot name the builds' \
-             cgroup {} (a `\"` or a line break in its path)",
-            hierarchy.builds_dir().display()
-        )
-    })?;
+/// With why, when builds cannot be matched by their cgroup here, `nft` cannot
+/// change the ruleset, the server's hosts do not resolve, or the host's links
+/// cannot be read.
+fn put_in_place(
+    table: &Table,
+    cgroups: Option<&Hierarchy>,
+    server: &ServerHosts,
+) -> Result<(), Cause> {
+    let hierarchy = cgroups.ok_or(Cause::NoCgroup)?;
+    let builds = hierarchy
+        .builds_name()
+        .ok_or_else(|| Cause::UnquotableCgroup(hierarchy.builds_dir().to_path_buf()))?;
     let server = server_addrs(server)?;
-    let links = local::links()?;
-    load(&(baseline_script(table, &builds) + &local_script(table, &links, &server))).context(
-        "nftables refused rules on the builds' cgroup; `socket cgroupv2` needs Linux 5.13 \
-         or later",
+    let links = local::links().map_err(|e| Cause::LinksUnreadable(format!("{e:#}")))?;
+    load(&(baseline_script(table, &builds) + &local_script(table, &links, &server))).map_err(
+        |e| match e {
+            NftError::NoSudo(e) => Cause::SudoMissing(e),
+            NftError::Missing(e) => Cause::NftMissing(e),
+            NftError::Denied(e) => Cause::NftDenied(e),
+            NftError::SetuidIgnored(e) => Cause::SetuidIgnored(e),
+            NftError::Unsupported(e) => Cause::NftUnsupported(e),
+            // What the baseline adds to an ordinary table is its match on
+            // the builds' cgroup.
+            NftError::Failed(e) => Cause::CgroupMatchRefused(e),
+        },
     )?;
-    match probe(hierarchy)
-        .context("checking that the rules on the builds' cgroup hold a process there")?
-    {
-        Probe::Refused => Ok(()),
-        Probe::Connected => anyhow::bail!(
-            "a process in the builds' cgroup reached a local address the policy refuses: \
-             this kernel does not match `socket cgroupv2` from the worker's cgroup \
-             namespace. Run the worker's container with `cgroup: host` \
-             (`--cgroupns=host`), or on Linux 6.11 or a stable kernel with its fix \
-             (design/implemented/build-network.md#where-builds-cannot-be-matched-by-cgroup)"
-        ),
+    match probe(hierarchy) {
+        Ok(Probe::Refused) => Ok(()),
+        Ok(Probe::Connected) => Err(Cause::ProbeConnected),
+        Err(e) => Err(Cause::ProbeFailed(format!("{e:#}"))),
     }
 }
 
@@ -1521,9 +1906,10 @@ mod tests {
             },
         ] {
             assert!(
-                server_addrs(&server)
-                    .err()
-                    .is_some_and(|e| format!("{e:#}").contains("the server's host")),
+                matches!(
+                    server_addrs(&server),
+                    Err(Cause::ServerUnresolved(e)) if e.starts_with("does-not-resolve.invalid: ")
+                ),
                 "{server:?}"
             );
         }
@@ -1541,6 +1927,66 @@ mod tests {
                 && resolved.skipped[0].starts_with("does-not-resolve.invalid:8081: "),
             "{:?}",
             resolved.skipped
+        );
+    }
+
+    /// An [`NftError`] variant, made from its text.
+    type Variant = fn(String) -> NftError;
+
+    /// What `nft` says sorts into what the operator can do about it.
+    #[test]
+    fn nft_errors_are_sorted_by_their_fix() {
+        let cases: [(&str, Variant); 9] = [
+            ("sudo: nft: command not found", NftError::Missing),
+            ("sudo: a password is required", NftError::Denied),
+            (
+                "netlink: Error: cache initialization failed: Operation not permitted",
+                NftError::Denied,
+            ),
+            (
+                "netlink: Error: cache initialization failed: Protocol not supported",
+                NftError::Unsupported,
+            ),
+            (
+                "Error: Could not process rule: No such file or directory\n\
+                 socket cgroupv2 level 2 \"a/builds\" jump builds",
+                NftError::Failed,
+            ),
+            (
+                "sudo: The \"no new privileges\" flag is set, which prevents sudo from \
+                 running as root.\nsudo: If sudo is running in a container, you may need to \
+                 adjust the container configuration to disable the flag.",
+                NftError::SetuidIgnored,
+            ),
+            (
+                "sudo: effective uid is not 0, is /usr/bin/sudo on a file system with the \
+                 'nosuid' option set or an NFS file system without root privileges?",
+                NftError::SetuidIgnored,
+            ),
+            // Sudo goes on after this line, and what follows is the answer.
+            (
+                "sudo: setrlimit(RLIMIT_CORE): Operation not permitted\n\
+                 Error: Could not process rule: No such file or directory",
+                NftError::Failed,
+            ),
+            (
+                "sudo: setrlimit(RLIMIT_CORE): Operation not permitted\n\
+                 sudo: nft: command not found",
+                NftError::Missing,
+            ),
+        ];
+        for (stderr, expected) in cases {
+            assert_eq!(
+                std::mem::discriminant(&NftError::classify(stderr)),
+                std::mem::discriminant(&expected(String::new())),
+                "{stderr}"
+            );
+        }
+        assert_eq!(
+            NftError::classify(
+                "sudo: setrlimit(RLIMIT_CORE): Operation not permitted\nError: no such table\n"
+            ),
+            NftError::Failed("Error: no such table".to_string())
         );
     }
 
@@ -1687,6 +2133,143 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A worker without the policy builds anyway, unless it requires it.
+    #[test]
+    fn only_a_required_policy_that_cannot_be_applied_declines_builds() {
+        let cause = || Cause::NftMissing("sudo: nft: command not found".to_string());
+        assert_eq!(status_without(Mode::Off, cause()), Status::Off);
+        assert_eq!(
+            status_without(Mode::Auto, cause()),
+            Status::Unprotected(cause())
+        );
+        assert_eq!(
+            status_without(Mode::Required, cause()),
+            Status::Declining(cause())
+        );
+    }
+
+    /// A table that cannot be removed would refuse builds their repository,
+    /// so the worker takes none rather than say they run without the policy.
+    /// An `nft` that cannot reach nftables made no table to remove.
+    #[test]
+    fn a_table_that_cannot_be_removed_declines_builds() {
+        let cause = || Cause::NoCgroup;
+        for unreachable in [
+            NftError::NoSudo("sudo: No such file or directory".to_string()),
+            NftError::Missing("sudo: nft: command not found".to_string()),
+            NftError::Denied("sudo: a password is required".to_string()),
+            NftError::SetuidIgnored("sudo: effective uid is not 0".to_string()),
+            NftError::Unsupported("Protocol not supported".to_string()),
+        ] {
+            assert_eq!(
+                after_removal(&table(), cause(), Err(unreachable)),
+                Status::Unprotected(cause())
+            );
+        }
+        assert_eq!(
+            after_removal(&table(), cause(), Ok(())),
+            Status::Unprotected(cause())
+        );
+        let failed = NftError::Failed("Error: Could not process rule".to_string());
+        assert_eq!(
+            after_removal(&table(), cause(), Err(failed.clone())),
+            Status::Declining(Cause::TableNotRemoved {
+                table: table().name().to_string(),
+                error: failed.to_string(),
+            })
+        );
+    }
+
+    /// A worker in `state`, with no cgroups and no server.
+    fn network(mode: Mode, state: State) -> BuildNetwork {
+        BuildNetwork {
+            mode,
+            table: table(),
+            cgroups: None,
+            server: ServerHosts::default(),
+            state: Arc::new(tokio::sync::Mutex::new(state)),
+        }
+    }
+
+    /// One build at a time claims the report of a status, until a report
+    /// goes through, and again once the status changes.
+    #[tokio::test]
+    async fn a_status_is_reported_once_per_change() {
+        let net = network(Mode::Auto, State::new(Status::Unprotected(Cause::NoCgroup)));
+        let opened = net
+            .open(
+                1,
+                None,
+                Inputs {
+                    allow: Vec::new(),
+                    pacman_conf: PathBuf::new(),
+                    mirrorlist: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(opened, Opened::Unprotected(Cause::NoCgroup)));
+        assert_eq!(net.claim_report(&Cause::NoCgroup).await, Claim::Claimed);
+        // A build that opens while the report is on its way does not send it.
+        assert_eq!(net.claim_report(&Cause::NoCgroup).await, Claim::Taken);
+        // A report that failed leaves it to the next build.
+        net.release_report(&Cause::NoCgroup).await;
+        assert_eq!(net.claim_report(&Cause::NoCgroup).await, Claim::Claimed);
+        assert_eq!(net.claim_report(&Cause::NoCgroup).await, Claim::Taken);
+        // A claim on another cause than the status's is not one.
+        let removed = Cause::TableRemoved(table().name().to_string());
+        assert_eq!(net.claim_report(&removed).await, Claim::Taken);
+        net.release_report(&removed).await;
+        let mut state = net.state.lock().await;
+        assert!(state.is_reported);
+        state.record(Status::Unprotected(Cause::NoCgroup));
+        assert!(state.is_reported);
+        state.record(Status::Unprotected(removed.clone()));
+        assert!(!state.is_reported);
+        state.record(Status::Enforced);
+        assert_eq!(*state, State::new(Status::Enforced));
+    }
+
+    /// A transient cause whose text changes from one attempt to the next is
+    /// the same cause: it is not said, nor reported, again.
+    #[test]
+    fn a_cause_is_recorded_by_its_kind() {
+        let unresolved = |e: &str| Status::Unprotected(Cause::ServerUnresolved(e.to_string()));
+        let mut state = State::new(unresolved("aurcache.lan: timed out"));
+        state.is_reported = true;
+        state.record(unresolved("aurcache.lan: no address"));
+        assert!(state.is_reported);
+        assert_eq!(state.status, unresolved("aurcache.lan: timed out"));
+        state.record(Status::Unprotected(Cause::LinksUnreadable(String::new())));
+        assert!(!state.is_reported);
+        state.record(Status::Declining(Cause::LinksUnreadable(
+            "other".to_string(),
+        )));
+        assert!(matches!(state.status, Status::Declining(_)));
+    }
+
+    /// A worker that could not remove its table refuses every build with
+    /// that, and its fix.
+    #[tokio::test]
+    async fn a_table_left_in_place_declines_builds() {
+        let stuck = Cause::TableNotRemoved {
+            table: table().name().to_string(),
+            error: "nft: Error: Could not process rule".to_string(),
+        };
+        let net = network(Mode::Auto, State::new(Status::Declining(stuck.clone())));
+        assert_eq!(net.declining_reason().await, Some(stuck.refusal()));
+        let inputs = Inputs {
+            allow: Vec::new(),
+            pacman_conf: PathBuf::new(),
+            mirrorlist: None,
+        };
+        let Err(e) = net.open(1, None, inputs).await else {
+            panic!("a build ran on a worker that declines builds");
+        };
+        assert_eq!(e.to_string(), stuck.refusal());
+        assert!(e.to_string().contains(stuck.fix()));
     }
 
     #[test]

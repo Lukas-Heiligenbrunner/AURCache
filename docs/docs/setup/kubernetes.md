@@ -106,7 +106,7 @@ need under Docker, and some clusters cannot give it.
   worker holds each build to its [network
   policy](../workers/split-chroot.md#what-builds-can-reach-on-the-network) by
   its cgroup, and a pod cannot leave its cgroup namespace; on an older kernel
-  the worker takes no builds unless `WORKER_BUILD_FIREWALL=0`.
+  builds run without the policy, and the worker warns.
 - **A storage class for raw block volumes**, for the storage pools. Most CSI
   drivers for disks can do this (cloud disks, Ceph RBD, Longhorn, TopoLVM,
   OpenEBS LVM). Where yours cannot, keep the pool in an image file instead

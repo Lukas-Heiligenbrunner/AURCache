@@ -33,7 +33,8 @@ fn a_builds_cgroup_reports_its_peak_memory() {
     let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
     let cgroup = hierarchy
         .for_build(4242, &BuildLimits::default())
-        .expect("creating the build cgroup");
+        .expect("creating the build cgroup")
+        .cgroup;
 
     let handle = cgroup.procs_handle().expect("opening cgroup.procs");
     let mut cmd = Command::new("/bin/sh");
@@ -85,13 +86,12 @@ fn a_kill_is_attributed_to_the_total_or_to_the_builds_own_limit() {
     let hog = "a=$(head -c 524288000 /dev/zero | tr '\\0' 'x'); echo ${#a} >/dev/null";
 
     let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
-    hierarchy
-        .apply_total(&BuildLimits {
-            memory_max: Some(400 * MIB),
-            swap_max: Some(0),
-            cpus: None,
-        })
-        .expect("applying the total");
+    let dropped = hierarchy.apply_total(&BuildLimits {
+        memory_max: Some(400 * MIB),
+        swap_max: Some(0),
+        cpus: None,
+    });
+    assert!(dropped.is_empty(), "applying the total: {dropped:?}");
 
     let classify = |cgroup: &BuildCgroup, before: Option<u64>| {
         let during = hierarchy
@@ -111,7 +111,8 @@ fn a_kill_is_attributed_to_the_total_or_to_the_builds_own_limit() {
                 cpus: None,
             },
         )
-        .expect("creating the build cgroup");
+        .expect("creating the build cgroup")
+        .cgroup;
     let before = hierarchy.total_ooms();
     assert!(
         !run_in(&roomy, hog).success(),
@@ -134,7 +135,8 @@ fn a_kill_is_attributed_to_the_total_or_to_the_builds_own_limit() {
                 cpus: None,
             },
         )
-        .expect("creating the build cgroup");
+        .expect("creating the build cgroup")
+        .cgroup;
     let before = hierarchy.total_ooms();
     assert!(
         !run_in(&tight, hog).success(),
