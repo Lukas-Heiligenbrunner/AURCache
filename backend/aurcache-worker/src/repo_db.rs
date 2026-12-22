@@ -75,7 +75,7 @@ impl RepoDbs {
             }
         };
         let got: ConditionalGet = client
-            .get_conditional(&url, etag.as_deref(), last_modified.as_deref())
+            .get_repository_file(&url, etag.as_deref(), last_modified.as_deref())
             .await
             .with_context(|| format!("fetching {url}"))?;
         let Some(bytes) = got.body else {

@@ -33,7 +33,10 @@ that the server signed. Only the enrollment routes work without one.
    fingerprint (`AURCACHE_SERVER_CA_FINGERPRINT` for the workers here) checks
    it; one without trusts the CA on first use. Either way it keeps the CA and
    verifies the server against it alone from then on: a certificate for the
-   server's name that a public authority issued is refused.
+   server's name that a public authority issued is refused. This applies to
+   the protocol only. The workers here fetch the repository's `repo.db` as
+   pacman does, with the platform's trusted authorities, so a repository behind
+   a proxy with a public certificate works.
 2. **Register.** The worker makes a key pair, then sends `POST
    /api/worker/register` with a certificate signing request and a description
    of itself: name, architectures, concurrency, priority, package affinity, its

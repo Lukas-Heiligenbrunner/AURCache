@@ -1,4 +1,5 @@
-//! A worker's clients trust the server's CA and nothing else.
+//! A worker's protocol clients trust only the pinned CA. Its repository fetch
+//! trusts the platform's roots and not the pinned CA.
 //!
 //! `SSL_CERT_FILE` stands in for the platform's roots, so the test needs no
 //! network and no particular host store. It is the only test in this binary
@@ -73,7 +74,7 @@ async fn poll(base: &str, ca_pem: &str) {
 }
 
 #[tokio::test]
-async fn pinned_ca_is_the_only_root() {
+async fn the_pinned_ca_is_the_only_root_of_the_protocol() {
     let dir = tempfile::tempdir().unwrap();
     let issuer = Ca::load_or_create(&dir.path().join("issuer")).unwrap();
     let other = Ca::load_or_create(&dir.path().join("other")).unwrap();
@@ -109,6 +110,7 @@ async fn pinned_ca_is_the_only_root() {
         "a worker pinned to the issuer refused it: {outcome:?}"
     );
 
+    let other = &other;
     let outcome = handshake(&config, |base| async move {
         poll(&base, other.ca_cert_pem()).await;
     })
@@ -116,5 +118,15 @@ async fn pinned_ca_is_the_only_root() {
     assert!(
         outcome.is_err(),
         "a worker pinned to another CA accepted the server"
+    );
+
+    let outcome = handshake(&config, |base| async move {
+        let worker = WorkerClient::enrollment(&base, other.ca_cert_pem()).unwrap();
+        let _ = worker.get_repository_file(&base, None, None).await;
+    })
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "a worker pinned to another CA refused a repository the platform trusts: {outcome:?}"
     );
 }

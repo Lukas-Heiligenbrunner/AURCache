@@ -71,7 +71,7 @@ The worker fetches `repo.db` **per job** — once before the chroot is prepared,
 and again (conditionally) at promote — because it changes on every build: each
 completed build appends a package. Freshness comes from `If-None-Match` /
 `If-Modified-Since` (`aurcache-worker/src/repo_db.rs`, via a
-`get_conditional` on `WorkerClient`), with the bytes *and the already-parsed
+`get_repository_file` on `WorkerClient`), with the bytes *and the already-parsed
 map* cached per URL; a `304` replays the parse for free.
 
 **A failure never returns a stale copy.** A network error, a non-200/304
@@ -157,7 +157,7 @@ is clean again before a chroot reads it, and the steady state is one cheap
 
 - `backend/aurcache-worker-core/src/repo.rs` — `repo_db_url(section, arch)`
   (requires `url = "2"` in `aurcache-worker-core/Cargo.toml`).
-- `backend/aurcache-worker-core/src/client.rs` — `WorkerClient::get_conditional`
+- `backend/aurcache-worker-core/src/client.rs` — `WorkerClient::get_repository_file`
   (304 → `None` body, 200 → bytes plus validators).
 - `backend/aurcache-worker/src/repo_db.rs` (new) — per-URL
   `{etag, last_modified, bytes, parsed map}`, 304 replay, errors never stale.
