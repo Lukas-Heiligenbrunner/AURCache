@@ -299,9 +299,13 @@ same path, for a PKGBUILD that clones in `prepare()`. Each build gets a fresh
 copy renamed over the last, so nothing a build leaves at that path reaches a
 later build.
 
-If the file cannot be read, every build offered a key fails until it can,
-with an error naming `WORKER_SSH_KNOWN_HOSTS`: the worker never falls back to
-accepting hosts on first use.
+If the file does not exist, ssh accepts a host key on first use, as with no
+file configured, until the file exists. The worker writes a warning about it to
+its own log when it starts, and to the log of each build offered a key. To stop
+the warning, create the file, or unset `WORKER_SSH_KNOWN_HOSTS`.
+
+If the file exists but cannot be read, every build offered a key fails until
+it can, with an error naming `WORKER_SSH_KNOWN_HOSTS`.
 
 ## What a build can do with a key
 

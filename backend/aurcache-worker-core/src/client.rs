@@ -7,6 +7,9 @@
 //! * [`WorkerClient::authenticated`] — presents the CA-signed client
 //!   certificate (mTLS) and validates the server against the pinned CA; used
 //!   for all job endpoints.
+//!
+//! Both fetch the repository database with another client, which trusts the
+//! platform's roots and not the pinned CA (see [`WorkerClient::get_repository_file`]).
 
 use crate::protocol::PackagesRefused;
 use crate::repo::{Endpoint, RepoSection};
@@ -20,6 +23,7 @@ use percent_encoding::{AsciiSet, CONTROLS};
 use reqwest::{
     Body, Certificate, Client, ClientBuilder, Identity, RequestBuilder, Response, StatusCode,
 };
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio_util::io::ReaderStream;
 
@@ -163,6 +167,9 @@ pub struct WorkerClient {
     /// only once it has all of it, so [`READ_TIMEOUT`] would fail every upload
     /// longer than thirty seconds while bytes were still flowing.
     upload_http: Client,
+    /// The client for the repository, built on first use (see
+    /// [`Self::repo_http`]).
+    repo_http: OnceLock<Client>,
     base: String,
     /// The `[repo]` section rendered for this worker from the server's
     /// template. `None` when this server publishes no repository, or no host
@@ -252,6 +259,18 @@ fn pinned(ca: Certificate) -> ClientBuilder {
         .connect_timeout(CONNECT_TIMEOUT)
 }
 
+/// A client that trusts the platform's roots, as pacman does when it fetches
+/// the same repository: the repository can be published behind a proxy with
+/// a public certificate, and what it serves is public.
+fn repository() -> Result<Client> {
+    Client::builder()
+        .tls_backend_rustls()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .build()
+        .context("building repository client")
+}
+
 /// SHA-256 fingerprint of a PEM certificate: the same function the server
 /// logs its CA fingerprint with, so a pinned value always matches.
 fn ca_fingerprint(pem: &str) -> Result<String> {
@@ -283,6 +302,7 @@ impl WorkerClient {
             repo: None,
             // An enrolling worker has no job to upload for.
             upload_http: http.clone(),
+            repo_http: OnceLock::new(),
             http,
             base: base.to_string(),
             registration: std::sync::Mutex::new(None),
@@ -328,11 +348,23 @@ impl WorkerClient {
         Ok(Self {
             repo,
             upload_http,
+            repo_http: OnceLock::new(),
             http,
             base: base.to_string(),
             registration: std::sync::Mutex::new(Some(registration)),
             lease: std::sync::Mutex::new(Some(lease)),
         })
+    }
+
+    /// The client for the repository, built on first use: on a host without
+    /// the platform's roots, building it fails the repository fetch alone,
+    /// and the protocol still works.
+    fn repo_http(&self) -> Result<&Client> {
+        if let Some(client) = self.repo_http.get() {
+            return Ok(client);
+        }
+        let client = repository()?;
+        Ok(self.repo_http.get_or_init(|| client))
     }
 
     fn url(&self, path: &str) -> String {
@@ -583,21 +615,23 @@ impl WorkerClient {
         resp.json().await.context("decoding heartbeat answer")
     }
 
-    /// Conditional GET of a resource outside the `/api/worker` mount — the
-    /// repository DB, which lives on the same server but on the repo port.
+    /// Conditional GET of a repository file, such as the repository DB, which
+    /// lives outside the `/api/worker` mount: on the repo port of the same
+    /// server, or behind a proxy. The request trusts the platform's roots and
+    /// not the pinned CA (see [`repository`]).
     ///
     /// A `304 Not Modified` returns a `None` body meaning "your copy is
     /// current"; a `200` returns the new bytes together with the `ETag` and
     /// `Last-Modified` they came with, so a caller can replay them next time.
     /// Anything else is an error: the caller must treat that as "nothing
     /// authoritative known", never as "reuse what you had".
-    pub async fn get_conditional(
+    pub async fn get_repository_file(
         &self,
         url: &str,
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> Result<ConditionalGet> {
-        let mut req = self.http.get(url);
+        let mut req = self.repo_http()?.get(url);
         if let Some(etag) = etag {
             req = req.header(reqwest::header::IF_NONE_MATCH, etag);
         }
@@ -717,6 +751,7 @@ mod tests {
         WorkerClient {
             repo: None,
             upload_http: Client::new(),
+            repo_http: OnceLock::new(),
             http: Client::new(),
             base: base.to_string(),
             registration: std::sync::Mutex::new(None),

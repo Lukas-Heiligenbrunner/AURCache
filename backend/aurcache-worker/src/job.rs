@@ -262,6 +262,12 @@ async fn prepare_job(
         ssh_agent,
     )
     .context("staging build credentials")?;
+    if let Some(warning) = credential
+        .as_ref()
+        .and_then(|credential| credential.host_keys.warning())
+    {
+        log(client, build_id, &format!("[worker] {warning}\n")).await;
+    }
 
     let cfg_dir = workdir.join("config");
     // The server sends no `[repo]` section; the worker appends one rendered for
@@ -487,7 +493,7 @@ async fn prepare_build_tree(
 /// bind read-write. Staging still never writes through what it finds at the
 /// path, but renames a fresh copy over it (see `credentials::stage_known_hosts`).
 fn known_hosts_bind(credential: &StagedCredential) -> Option<BindMount> {
-    let dir = credential.known_hosts.as_deref()?.parent()?;
+    let dir = credential.host_keys.pinned()?.parent()?;
     Some(BindMount {
         host: dir.to_path_buf(),
         chroot: dir.to_path_buf(),
@@ -1510,11 +1516,12 @@ mod tests {
         let mut credential = StagedCredential {
             git_ssh_command: credentials::git_ssh_command(None),
             agent_socket: PathBuf::from("/var/lib/aurcache-worker/agent/default/agent.sock"),
-            known_hosts: None,
+            host_keys: credentials::HostKeys::FirstUse,
         };
         assert_eq!(known_hosts_bind(&credential), None);
 
-        credential.known_hosts = Some(dir.join(credentials::KNOWN_HOSTS_FILE));
+        credential.host_keys =
+            credentials::HostKeys::Pinned(dir.join(credentials::KNOWN_HOSTS_FILE));
         assert_eq!(
             known_hosts_bind(&credential),
             Some(BindMount {

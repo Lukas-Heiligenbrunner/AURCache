@@ -53,6 +53,11 @@ use crate::config::Config;
 pub fn known_hosts_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("ssh-known-hosts")
 }
+
+/// Where the documentation says how to pin host keys.
+const HOST_KEYS_DOCS: &str =
+    "https://lukas-heiligenbrunner.github.io/AURCache/docs/workers/credentials#host-keys";
+
 /// Filename of the key the worker generates.
 pub const KEY_FILE: &str = "id_ed25519";
 /// `known_hosts` filename within that directory.
@@ -76,10 +81,87 @@ pub struct StagedCredential {
     /// The agent's socket, which builds reach on the same path inside the
     /// chroot and out.
     pub agent_socket: PathBuf,
-    /// The staged `known_hosts` that `git_ssh_command` names, which builds
-    /// read on the same path inside the chroot and out; `None` when none is
-    /// configured.
-    pub known_hosts: Option<PathBuf>,
+    /// The host keys that `git_ssh_command` trusts.
+    pub host_keys: HostKeys,
+}
+
+/// Which host keys a build's ssh trusts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeys {
+    /// Only those in the staged copy of `WORKER_SSH_KNOWN_HOSTS`, at this
+    /// path, which builds read on the same path inside the chroot and out.
+    Pinned(PathBuf),
+    /// A host's key on first use, as no `known_hosts` is configured.
+    FirstUse,
+    /// A host's key on first use, as the configured `known_hosts` does not
+    /// exist.
+    Missing(MissingHosts),
+}
+
+impl HostKeys {
+    /// The staged `known_hosts`, when ssh trusts only the hosts it names.
+    #[must_use]
+    pub fn pinned(&self) -> Option<&Path> {
+        match self {
+            Self::Pinned(path) => Some(path),
+            Self::FirstUse | Self::Missing(_) => None,
+        }
+    }
+
+    /// The warning for a build, when the configured `known_hosts` does not
+    /// exist.
+    #[must_use]
+    pub fn warning(&self) -> Option<&str> {
+        match self {
+            Self::Missing(missing) => Some(&missing.warning),
+            Self::Pinned(_) | Self::FirstUse => None,
+        }
+    }
+}
+
+/// A `WORKER_SSH_KNOWN_HOSTS` that names a file that does not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingHosts {
+    /// What the operator is told: the file and how to fix it.
+    pub warning: String,
+}
+
+/// What `read_known_hosts` found at the path that `WORKER_SSH_KNOWN_HOSTS`
+/// names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnownHostsFile {
+    /// The file's contents.
+    Found(Vec<u8>),
+    /// No file.
+    Missing(MissingHosts),
+}
+
+/// Read the `known_hosts` at `path`, which `WORKER_SSH_KNOWN_HOSTS` names.
+///
+/// Only a file that does not exist is [`KnownHostsFile::Missing`]. Any other
+/// error (a directory, a permission, I/O) is an error: the operator asked
+/// for the hosts that the file names and no others.
+pub fn read_known_hosts(path: &Path) -> Result<KnownHostsFile> {
+    match std::fs::read(path) {
+        Ok(hosts) => Ok(KnownHostsFile::Found(hosts)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(KnownHostsFile::Missing(MissingHosts {
+                warning: format!(
+                    "WORKER_SSH_KNOWN_HOSTS names {path}, which does not exist. SSH sources \
+                     accept a host's key on first use until it exists. Create it with \
+                     `ssh-keyscan <host> > {path}`, or unset the variable. See {HOST_KEYS_DOCS}",
+                    path = path.display()
+                ),
+            }))
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "WORKER_SSH_KNOWN_HOSTS names {}, which cannot be read; refusing to \
+                 build without the host keys it pins",
+                path.display()
+            )
+        }),
+    }
 }
 
 /// Which SSH key a build should use, and where it came from.
@@ -441,9 +523,9 @@ pub fn check_key_files(default: &Path, named: &[NamedKey], readers: KeyReaders) 
 /// file takes effect on the next build. The destination is shared by every
 /// job (see [`known_hosts_dir`]) and replaced each time.
 ///
-/// A configured `known_hosts` that cannot be read is an error, which fails the
-/// job: the operator asked for the hosts it names and no others, and staging
-/// none would leave ssh accepting any host on first use.
+/// A configured `known_hosts` that does not exist leaves ssh accepting a
+/// host's key on first use, as with none configured, and [`HostKeys::warning`]
+/// says so. Any other error reading it fails the job.
 pub fn stage_for_job(
     known_hosts: Option<&Path>,
     dir: &Path,
@@ -452,18 +534,19 @@ pub fn stage_for_job(
     let Some(agent_socket) = agent_socket else {
         return Ok(None);
     };
-    let known_hosts = known_hosts
-        .map(|src| stage_known_hosts(src, dir))
-        .transpose()?;
-
+    let host_keys = match known_hosts.map(read_known_hosts).transpose()? {
+        None => HostKeys::FirstUse,
+        Some(KnownHostsFile::Found(hosts)) => HostKeys::Pinned(stage_known_hosts(&hosts, dir)?),
+        Some(KnownHostsFile::Missing(missing)) => HostKeys::Missing(missing),
+    };
     Ok(Some(StagedCredential {
-        git_ssh_command: git_ssh_command(known_hosts.as_deref()),
+        git_ssh_command: git_ssh_command(host_keys.pinned()),
         agent_socket: agent_socket.to_path_buf(),
-        known_hosts,
+        host_keys,
     }))
 }
 
-/// Copy `src` into `dir` as `known_hosts`, readable by every user and
+/// Write `hosts` into `dir` as `known_hosts`, readable by every user and
 /// writable by the worker alone, and return where it went.
 ///
 /// Written beside the previous copy and renamed over it, never written
@@ -482,20 +565,13 @@ pub fn stage_for_job(
 ///
 /// The modes are the copy's own rather than the source's, so a `0600` secret
 /// mount still stages as a file the build user can read.
-fn stage_known_hosts(src: &Path, dir: &Path) -> Result<PathBuf> {
+fn stage_known_hosts(hosts: &[u8], dir: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let hosts = std::fs::read(src).with_context(|| {
-        format!(
-            "WORKER_SSH_KNOWN_HOSTS names {}, which cannot be read; refusing to \
-             build without the host keys it pins",
-            src.display()
-        )
-    })?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
         .with_context(|| format!("setting the mode of {}", dir.display()))?;
     let staged = dir.join(KNOWN_HOSTS_FILE);
-    match write_public(&staged, &hosts) {
+    match write_public(&staged, hosts) {
         Ok(()) => Ok(staged),
         Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => anyhow::bail!(
             "{} is a directory, where the worker stages known_hosts; remove it",
@@ -713,7 +789,7 @@ mod tests {
         StagedCredential {
             git_ssh_command: "ssh -o StrictHostKeyChecking=accept-new".to_string(),
             agent_socket: PathBuf::from(socket),
-            known_hosts: None,
+            host_keys: HostKeys::FirstUse,
         }
     }
 
@@ -900,7 +976,7 @@ mod tests {
 
         assert_eq!(cred.agent_socket, socket);
         let staged = dest.join(KNOWN_HOSTS_FILE);
-        assert_eq!(cred.known_hosts.as_ref(), Some(&staged));
+        assert_eq!(cred.host_keys, HostKeys::Pinned(staged.clone()));
         assert!(cred.git_ssh_command.contains(&staged.display().to_string()));
         assert!(!cred.git_ssh_command.contains("-i "));
         assert!(!dest.join(KEY_FILE).exists(), "no key is staged");
@@ -925,24 +1001,81 @@ mod tests {
         assert_eq!(mode(&dest), 0o755);
     }
 
-    /// A configured `known_hosts` that cannot be read refuses the job, naming
-    /// the setting and the file, rather than building with no pinned hosts --
-    /// which would accept any host on first use. Nothing is staged.
+    /// A configured `known_hosts` that does not exist leaves the build
+    /// accepting a host's key on first use, with a warning that names the
+    /// setting and the file and says how to fix it. Nothing is staged or
+    /// named in the command.
     #[test]
-    fn a_configured_known_hosts_that_cannot_be_read_refuses_the_job() {
+    fn a_configured_known_hosts_that_does_not_exist_accepts_on_first_use() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("no-such-known_hosts");
         let dest = known_hosts_dir(tmp.path());
 
-        let error = stage_for_job(Some(&missing), &dest, Some(&tmp.path().join("agent.sock")))
-            .expect_err("an unreadable known_hosts must refuse the job");
+        let cred = stage_for_job(Some(&missing), &dest, Some(&tmp.path().join("agent.sock")))
+            .unwrap()
+            .expect("staged");
+
+        assert_eq!(cred.git_ssh_command, git_ssh_command(None));
+        assert_eq!(cred.host_keys.pinned(), None);
+        let missing = missing.display();
+        assert_eq!(
+            cred.host_keys.warning(),
+            Some(
+                format!(
+                    "WORKER_SSH_KNOWN_HOSTS names {missing}, which does not exist. SSH sources \
+                     accept a host's key on first use until it exists. Create it with \
+                     `ssh-keyscan <host> > {missing}`, or unset the variable. See {HOST_KEYS_DOCS}"
+                )
+                .as_str()
+            )
+        );
+        assert!(!dest.join(KNOWN_HOSTS_FILE).exists());
+    }
+
+    /// A `known_hosts` that can be read pins the hosts it names, and warns of
+    /// nothing.
+    #[test]
+    fn a_configured_known_hosts_that_can_be_read_is_pinned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hosts = tmp.path().join("src-hosts");
+        std::fs::write(&hosts, "github.com ssh-ed25519 AAAA").unwrap();
+        let dest = known_hosts_dir(tmp.path());
+
+        let cred = stage_for_job(Some(&hosts), &dest, Some(&tmp.path().join("agent.sock")))
+            .unwrap()
+            .expect("staged");
+
+        let staged = dest.join(KNOWN_HOSTS_FILE);
+        assert_eq!(cred.git_ssh_command, git_ssh_command(Some(&staged)));
+        assert!(cred.git_ssh_command.contains("StrictHostKeyChecking=yes"));
+        assert_eq!(cred.host_keys.warning(), None);
+    }
+
+    /// A configured `known_hosts` that exists but cannot be read refuses the
+    /// job, naming the setting and the file, rather than building with no
+    /// pinned hosts -- which would accept any host on first use. Nothing is
+    /// staged.
+    #[test]
+    fn a_configured_known_hosts_that_cannot_be_read_refuses_the_job() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unreadable = tmp.path().join("a-directory");
+        std::fs::create_dir(&unreadable).unwrap();
+        let dest = known_hosts_dir(tmp.path());
+
+        let error = stage_for_job(
+            Some(&unreadable),
+            &dest,
+            Some(&tmp.path().join("agent.sock")),
+        )
+        .expect_err("an unreadable known_hosts must refuse the job");
 
         let message = format!("{error:#}");
         assert!(message.contains("WORKER_SSH_KNOWN_HOSTS"), "{message}");
         assert!(
-            message.contains(&missing.display().to_string()),
+            message.contains(&unreadable.display().to_string()),
             "{message}"
         );
+        assert!(message.contains("refusing to build"), "{message}");
         assert!(!dest.join(KNOWN_HOSTS_FILE).exists());
     }
 

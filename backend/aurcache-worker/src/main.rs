@@ -81,7 +81,9 @@ async fn main() -> Result<()> {
 const WITHOUT_KEY: &str =
     "builds go ahead without an SSH key, and a source that needs one fails at its fetch";
 
-/// Prepare the SSH key used for authenticated sources and log its public half.
+/// Prepare the SSH key used for authenticated sources and log its public half,
+/// and warn when the `known_hosts` configured for it is missing or cannot be
+/// read.
 ///
 /// Generation is a one-time, first-start event, but the public key is logged on
 /// *every* start: it is what the operator has to paste into GitHub, and hunting
@@ -103,6 +105,14 @@ async fn announce_build_credential(cfg: &Config) {
         }
         Ok(None) => tracing::info!("Using configured build SSH key {}", source.path().display()),
         Err(e) => tracing::warn!("No build SSH key available ({e:#}); {WITHOUT_KEY}"),
+    }
+    let Some(path) = &cfg.ssh_known_hosts else {
+        return;
+    };
+    match credentials::read_known_hosts(path) {
+        Ok(credentials::KnownHostsFile::Found(_)) => {}
+        Ok(credentials::KnownHostsFile::Missing(missing)) => tracing::warn!("{}", missing.warning),
+        Err(e) => tracing::warn!("{e:#}"),
     }
 }
 
