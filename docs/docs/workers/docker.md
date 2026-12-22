@@ -56,6 +56,8 @@ not point root's pacman at paths a build can write: no `Include`, `CacheDir`,
 build directory. The default one includes its mirrorlists from
 `/etc/pacman.d`, which is root's.
 
+### The build directory {#build-directory}
+
 With `BUILD_ARTIFACT_DIR` set the worker builds against the mounted Docker
 socket: the directory must be a path the Docker daemon can bind, with the same
 directory visible to the worker. Nothing is run from it, so a filesystem
@@ -64,7 +66,9 @@ builds against a Podman it runs inside its own container.
 
 The worker creates the directory mode `0700` and warns at startup when it is
 open to others: keep it `0700`, owned by the worker's user
-([why](../overview/upgrading.md#from-0-6)).
+([why](../overview/upgrading.md#from-0-6)). To fix one that is open, run
+`chmod 700` on the directory on the Docker host: the path that
+`BUILD_ARTIFACT_DIR` names, not the path inside the worker's container.
 
 ### The build agent
 
