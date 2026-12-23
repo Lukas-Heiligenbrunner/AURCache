@@ -305,11 +305,12 @@ by what changed for its users: CLI 0.6.1 may require `aurcache-client` 0.7.
 
 The five components with an AUR package start at `0.6.0`, the version the
 server, the AUR packages and the `v0.6.0` tag are already at. The Kubernetes
-worker is at `0.1.0`, so its first release is above it. A release is
-always above the version of the component's crate. From there each moves
-on its own: a worker fix releases the worker alone. Versions may keep
-matching when components are released together, but no workspace-wide
-version enforces that.
+worker's crate is at `0.1.0`, and its first release is 0.7.0, with the other
+components. A release's version is above the version of the component's
+crate before the release, and `scripts/release.sh` sets the crate to it.
+From there each moves on its own: a worker fix releases the worker alone.
+Versions may keep matching when components are released together, but no
+workspace-wide version enforces that.
 
 `aurcache-worker-core` stops reporting a version of its own. The binary passes
 in its own `full_version(component, env!("CARGO_PKG_VERSION"))`: through the
