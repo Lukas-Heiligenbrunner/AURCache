@@ -121,6 +121,7 @@ pub fn preview(job: Job, expr: &str, count: usize) -> SchedulePreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aurcache_common::api::events::Event;
 
     #[test]
     fn a_preview_says_what_kind_of_answer_it_is() {
@@ -160,6 +161,27 @@ mod tests {
             preview(Job::AutoUpdate, "0 0 * * * *", 1),
             SchedulePreview::Invalid { .. }
         ));
+    }
+
+    /// The activity log finds the fix for an unusable schedule by the job's
+    /// name, so a renamed job must fail here rather than lose its fix.
+    #[test]
+    fn an_unusable_schedule_of_each_job_says_how_to_fix_it() {
+        for job in [Job::AutoUpdate, Job::MirrorRanking] {
+            let fix = match job {
+                Job::AutoUpdate => {
+                    "If AUTO_UPDATE_SCHEDULE sets it, fix that variable. If not, change or reset \
+                     it on the Settings page."
+                }
+                Job::MirrorRanking => "Set MIRROR_RANK_SCHEDULE to another schedule, or unset it.",
+            };
+            let message = Event::ScheduleInvalid {
+                job: job.name().to_string(),
+                error: "it never fires".to_string(),
+            }
+            .message();
+            assert!(message.ends_with(fix), "{job:?}: {message}");
+        }
     }
 
     #[test]

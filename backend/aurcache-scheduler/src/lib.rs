@@ -9,8 +9,9 @@ pub mod signing_backfill;
 pub mod signing_expiry;
 pub mod update_version_check;
 
+use aurcache_common::env_warning::{Reader, Unparsed};
 use aurcache_common::schedule::Schedule;
-use aurcache_common::units::parse_duration;
+use aurcache_common::units::{describe_duration, parse_duration};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -26,11 +27,14 @@ pub(crate) fn env_duration(key: aurcache_common::server_env::Var, default: Durat
     };
     parse_duration(&raw).map_or_else(
         || {
-            warn!(
-                "ignoring {key}={raw:?} (expected seconds, or a duration such as 12h or 90d); \
-                 using {}s",
-                default.as_secs()
-            );
+            let warning = Unparsed {
+                reader: Reader::Server,
+                var: key.name(),
+                value: &raw,
+                expected: "expected seconds, or a duration such as 12h or 90d",
+                default: &describe_duration(default.as_secs()),
+            };
+            warn!("{warning}");
             default
         },
         Duration::from_secs,

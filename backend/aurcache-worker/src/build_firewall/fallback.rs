@@ -94,8 +94,9 @@ impl UnknownMode {
     #[must_use]
     pub fn warning(&self) -> String {
         format!(
-            "{MODE_ENV}={:?} is not one of {ACCEPTED}: using auto, so builds run without the \
-             build network policy where the worker cannot apply it. See {MODE_LINK}",
+            "{MODE_ENV} is {:?}: expected one of {ACCEPTED}. The worker uses auto, so builds \
+             run without the build network policy where the worker cannot apply it. Set \
+             {MODE_ENV} to one of those, or unset it. See {MODE_LINK}",
             self.0
         )
     }
@@ -328,10 +329,14 @@ mod tests {
         assert_eq!(Mode::from_value(None), Mode::Auto);
         assert_eq!(Mode::from_value(Some(OsStr::new("strict"))), Mode::Auto);
         assert_eq!(Mode::from_value(Some(OsStr::new("off"))), Mode::Off);
-        let warning = UnknownMode("strict".to_string()).warning();
-        assert!(
-            warning.contains(ACCEPTED) && warning.ends_with(MODE_LINK),
-            "{warning}"
+        assert_eq!(
+            UnknownMode("strict".to_string()).warning(),
+            format!(
+                "WORKER_BUILD_FIREWALL is \"strict\": expected one of 0, false, no, off, 1, \
+                 true, yes, on, auto or required. The worker uses auto, so builds run without \
+                 the build network policy where the worker cannot apply it. Set \
+                 WORKER_BUILD_FIREWALL to one of those, or unset it. See {MODE_LINK}"
+            )
         );
     }
 

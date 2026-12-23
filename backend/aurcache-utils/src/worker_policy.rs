@@ -9,8 +9,9 @@
 //! environment is fixed at start in every deployment, so a change needs a
 //! restart like any other setting.
 
+use aurcache_common::env_warning::{Reader, Unparsed};
 use aurcache_common::server_env::{self, Var};
-use aurcache_common::units::parse_duration;
+use aurcache_common::units::{describe_duration, parse_duration};
 use std::sync::LazyLock;
 
 /// The server's worker tuning; see [`worker_policy`].
@@ -67,10 +68,14 @@ impl WorkerPolicy {
                 return default;
             };
             parse_duration(&raw).unwrap_or_else(|| {
-                tracing::warn!(
-                    "ignoring {key}={raw:?} (expected seconds, or a duration such as 90s or \
-                     5m); using {default}s"
-                );
+                let warning = Unparsed {
+                    reader: Reader::Server,
+                    var: key.name(),
+                    value: &raw,
+                    expected: "expected seconds, or a duration such as 90s or 5m",
+                    default: &describe_duration(default),
+                };
+                tracing::warn!("{warning}");
                 default
             })
         };
@@ -79,7 +84,14 @@ impl WorkerPolicy {
                 return default;
             };
             raw.trim().parse().unwrap_or_else(|_| {
-                tracing::warn!("ignoring {key}={raw:?} (expected a whole number); using {default}");
+                let warning = Unparsed {
+                    reader: Reader::Server,
+                    var: key.name(),
+                    value: &raw,
+                    expected: "expected a whole number",
+                    default: &default.to_string(),
+                };
+                tracing::warn!("{warning}");
                 default
             })
         };
@@ -95,20 +107,30 @@ impl WorkerPolicy {
             reap_backstop_grace_secs: seconds(server_env::REAP_BACKSTOP_GRACE, 300),
             cert_validity_days: count(server_env::WORKER_CERT_VALIDITY_DAYS, 3650),
         };
-        // One late heartbeat should not cost a build its lease.
-        if policy.heartbeat_interval_secs.saturating_mul(2)
-            > u64::try_from(policy.lease_ttl_secs).unwrap_or(0)
-        {
-            tracing::warn!(
-                "{}={}s leaves less than two heartbeats per {}={}s: a single late \
-                 heartbeat will cost builds their lease",
-                server_env::WORKER_HEARTBEAT_INTERVAL,
-                policy.heartbeat_interval_secs,
-                server_env::LEASE_TTL,
-                policy.lease_ttl_secs,
-            );
+        if let Some(warning) = policy.short_lease() {
+            tracing::warn!("{warning}");
         }
         policy
+    }
+
+    /// The warning for a lease that lasts less than two heartbeats, unless it
+    /// lasts at least that long: one late heartbeat should not cost a build
+    /// its lease.
+    fn short_lease(&self) -> Option<String> {
+        let heartbeat = self.heartbeat_interval_secs;
+        let lease = u64::try_from(self.lease_ttl_secs).unwrap_or(0);
+        if heartbeat.saturating_mul(2) <= lease {
+            return None;
+        }
+        let (heartbeat_var, lease_var) =
+            (server_env::WORKER_HEARTBEAT_INTERVAL, server_env::LEASE_TTL);
+        Some(format!(
+            "{heartbeat_var} is {} and {lease_var} is {}: a lease lasts less than two \
+             heartbeats, so a single late heartbeat costs builds their lease. Raise {lease_var} \
+             to at least twice {heartbeat_var}, or lower {heartbeat_var}.",
+            describe_duration(heartbeat),
+            describe_duration(lease),
+        ))
     }
 }
 
@@ -168,6 +190,26 @@ mod tests {
     #[test]
     fn the_reap_interval_is_never_zero() {
         assert_eq!(policy(&[("REAP_INTERVAL", "0")]).reap_interval_secs, 1);
+    }
+
+    #[test]
+    fn a_lease_of_less_than_two_heartbeats_says_how_to_fix_it() {
+        assert_eq!(policy(&[]).short_lease(), None);
+        assert_eq!(
+            policy(&[("WORKER_HEARTBEAT_INTERVAL", "30s")]).short_lease(),
+            None
+        );
+        assert_eq!(
+            policy(&[("WORKER_HEARTBEAT_INTERVAL", "40s")])
+                .short_lease()
+                .as_deref(),
+            Some(
+                "WORKER_HEARTBEAT_INTERVAL is 40s and LEASE_TTL is 1m: a lease lasts less than \
+                 two heartbeats, so a single late heartbeat costs builds their lease. Raise \
+                 LEASE_TTL to at least twice WORKER_HEARTBEAT_INTERVAL, or lower \
+                 WORKER_HEARTBEAT_INTERVAL."
+            )
+        );
     }
 
     /// Nor the heartbeat: a worker would send them back to back.

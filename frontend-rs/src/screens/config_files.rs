@@ -225,6 +225,7 @@ fn ConfigFileEditor(setting: String, name: String, pkgbase: Option<String>) -> E
 mod tests {
     use super::FILES;
     use aurcache_client::Setting;
+    use aurcache_common::settings::Page;
 
     /// Every file here must be a setting the server knows, or saving it is a
     /// 404 that only shows up by clicking Save.
@@ -234,6 +235,20 @@ mod tests {
             assert!(
                 Setting::from_key(key).is_some(),
                 "{key} is not a setting key"
+            );
+        }
+    }
+
+    /// The server's warning about a value that does not parse sends the
+    /// operator here for exactly these settings.
+    #[test]
+    fn the_settings_that_say_they_are_here_are_here() {
+        for setting in Setting::ALL {
+            let here = FILES.iter().any(|(key, _)| *key == setting.meta().key);
+            assert_eq!(
+                setting.page() == Some(Page::ConfigFiles),
+                here,
+                "{setting:?}"
             );
         }
     }

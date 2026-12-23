@@ -134,6 +134,26 @@ pub enum Scope {
     Package,
 }
 
+/// A page of the web UI that changes and resets a setting's server-wide value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    /// A row on the Settings page.
+    Settings,
+    /// The Config files page, for the files that every build uses.
+    ConfigFiles,
+}
+
+impl Page {
+    /// The page's title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Settings => "Settings",
+            Self::ConfigFiles => "Config files",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
     VersionCheckInterval,
@@ -354,6 +374,28 @@ impl Setting {
     #[must_use]
     pub const fn empty_inherits(self) -> bool {
         matches!(self, Self::BuildSshKey)
+    }
+
+    /// The page of the web UI that changes and resets the server-wide value,
+    /// or `None` when only the API can (`DELETE /settings/<key>`). A package's
+    /// value is always on the package's Build config card or on a page that
+    /// it links to.
+    #[must_use]
+    pub const fn page(self) -> Option<Page> {
+        match self {
+            Self::VersionCheckInterval
+            | Self::AutoUpdateSchedule
+            | Self::BuildOnNewVersion
+            | Self::DateFormat
+            | Self::JobTimeout
+            | Self::MaxArtifactSize
+            | Self::ParseNetwork
+            | Self::BuildSshKey
+            | Self::BuildLocalNetwork => Some(Page::Settings),
+            Self::MakepkgConf | Self::PacmanConf => Some(Page::ConfigFiles),
+            // A package opts in on its own Build config card.
+            Self::PersistentBuilddir => None,
+        }
     }
 
     #[must_use]

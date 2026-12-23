@@ -9,9 +9,12 @@
 use crate::cache::CacheLimits;
 use crate::cgroup::BuildLimits;
 use crate::settings::keys;
+use aurcache_common::env_warning::{Reader, Unparsed};
+use aurcache_common::settings::parse_boolean;
 use aurcache_worker_core::config::{CoreConfig, env_opt};
 use aurcache_worker_core::repo::Endpoint;
 use aurcache_worker_core::settings::WorkerSettings;
+use std::fmt;
 use std::net::Ipv6Addr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -142,7 +145,7 @@ impl Config {
                 .unwrap_or_default(),
             pool_backing: pool_backing(
                 pool.clone(),
-                env_opt("WORKER_DISK_RESERVE").is_some_and(|v| truthy(&v)),
+                env_opt(DISK_RESERVE).is_some_and(|v| disk_reserve(&v)),
                 &chroot_dir,
             ),
             pool_mountpoint: pool_mountpoint(pool, &chroot_dir),
@@ -198,15 +201,49 @@ fn build_allow(raw: &str) -> Vec<Endpoint> {
         match host_port(entry) {
             Ok(parsed) if !entries.contains(&parsed) => entries.push(parsed),
             Ok(_) => {}
-            Err(e) => tracing::warn!("WORKER_BUILD_ALLOW: ignoring {e}"),
+            Err(problem) => {
+                let warning = DroppedEntry {
+                    var: "WORKER_BUILD_ALLOW",
+                    entry,
+                    problem: &problem,
+                };
+                tracing::warn!("{warning}");
+            }
         }
     }
     entries
 }
 
+/// An entry of the list variable `var` that the worker leaves out, because
+/// of `problem`. Shown, it says how to fix it.
+pub(crate) struct DroppedEntry<'a> {
+    pub var: &'a str,
+    pub entry: &'a str,
+    /// What is wrong with it, such as `expected host:port`.
+    pub problem: &'a str,
+}
+
+impl fmt::Display for DroppedEntry<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            var,
+            entry,
+            problem,
+        } = self;
+        write!(
+            f,
+            "{var} has the entry {entry:?}: {problem}. The worker leaves it out. Fix the entry, \
+             or remove it from {var}."
+        )
+    }
+}
+
+/// What [`host_port`] takes, as the warning about any other entry says it.
+const EXPECTED_HOST_PORT: &str = "expected host:port, with an IPv6 address in brackets";
+
 /// One `host:port` entry, an IPv6 address in brackets.
 fn host_port(raw: &str) -> Result<Endpoint, String> {
-    let invalid = || format!("not host:port: {raw:?}");
+    let invalid = || EXPECTED_HOST_PORT.to_string();
     let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
         let (host, port) = rest.split_once("]:").ok_or_else(invalid)?;
         // A zone (`fe80::1%eth0`) does not parse: the rules match an address,
@@ -325,11 +362,23 @@ fn pool_mountpoint(pool: Option<PathBuf>, chroot_dir: &Path) -> PathBuf {
 /// The subvolume the caches live in, at the pool's top.
 pub const CACHE_SUBVOLUME: &str = "cache";
 
-fn truthy(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+/// Whether to allocate the pool image in full rather than sparse.
+const DISK_RESERVE: &str = "WORKER_DISK_RESERVE";
+
+/// [`DISK_RESERVE`] set to `value`. A value that is not a boolean is no, with
+/// a warning.
+fn disk_reserve(value: &str) -> bool {
+    parse_boolean(value).unwrap_or_else(|_| {
+        let warning = Unparsed {
+            reader: Reader::Worker,
+            var: DISK_RESERVE,
+            value,
+            expected: "expected true or false (or yes/no, on/off, 1/0)",
+            default: "false",
+        };
+        tracing::warn!("{warning}");
+        false
+    })
 }
 
 /// The same three limits per build and for all builds together, read the same
@@ -419,7 +468,7 @@ mod tests {
         ] {
             assert_eq!(
                 host_port(invalid),
-                Err(format!("not host:port: {invalid:?}")),
+                Err(EXPECTED_HOST_PORT.to_string()),
                 "{invalid}"
             );
         }
@@ -430,6 +479,21 @@ mod tests {
         assert_eq!(
             build_allow("distcc.lan:3632, [fd00::5]:22,,nope,distcc.lan:3632"),
             [at("distcc.lan", 3632), at("fd00::5", 22)]
+        );
+    }
+
+    #[test]
+    fn a_dropped_entry_says_how_to_fix_it() {
+        let warning = DroppedEntry {
+            var: "WORKER_BUILD_ALLOW",
+            entry: "nope",
+            problem: EXPECTED_HOST_PORT,
+        };
+        assert_eq!(
+            warning.to_string(),
+            "WORKER_BUILD_ALLOW has the entry \"nope\": expected host:port, with an IPv6 \
+             address in brackets. The worker leaves it out. Fix the entry, or remove it from \
+             WORKER_BUILD_ALLOW."
         );
     }
 
@@ -595,10 +659,10 @@ mod tests {
     #[test]
     fn reserving_takes_the_usual_spellings_of_yes() {
         for yes in ["1", "true", "YES", " on "] {
-            assert!(truthy(yes), "{yes:?}");
+            assert!(disk_reserve(yes), "{yes:?}");
         }
-        for no in ["0", "false", "no", ""] {
-            assert!(!truthy(no), "{no:?}");
+        for no in ["0", "false", "no", "", "maybe"] {
+            assert!(!disk_reserve(no), "{no:?}");
         }
     }
 

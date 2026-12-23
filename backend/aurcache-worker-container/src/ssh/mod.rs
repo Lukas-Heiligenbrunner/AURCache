@@ -4,10 +4,10 @@
 pub mod agent;
 pub mod link;
 
-use agent::Agent;
-use anyhow::{Context, Result, bail};
+use agent::{Agent, StartError};
 use aurcache_common::ssh_key;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 /// The variable naming the SSH key's file, as on the chroot worker.
@@ -28,34 +28,92 @@ pub struct Credential {
     pub known_hosts: String,
 }
 
+/// One of [`KEY_VARIABLE`] and [`HOSTS_VARIABLE`], set without the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unpaired {
+    /// The key, without the hosts' keys.
+    KeyAlone,
+    /// The hosts' keys, without the key.
+    HostsAlone,
+}
+
+impl fmt::Display for Unpaired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeyAlone => write!(
+                f,
+                "{KEY_VARIABLE} is set and {HOSTS_VARIABLE} is not: name a file with the host \
+                 keys of the servers that the key is used with, for example the output of \
+                 `ssh-keyscan github.com`"
+            ),
+            Self::HostsAlone => write!(f, "{HOSTS_VARIABLE} is set and {KEY_VARIABLE} is not"),
+        }
+    }
+}
+
+impl std::error::Error for Unpaired {}
+
+/// Why [`CredentialFiles::load`] did not load the key.
+#[derive(Debug)]
+pub enum LoadError {
+    /// The hosts' keys cannot be read from `path`.
+    HostKeys {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    /// The ssh-agent with the key did not start.
+    Agent(StartError),
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HostKeys { path, error } => {
+                write!(f, "reading the SSH host keys {}: {error}", path.display())
+            }
+            Self::Agent(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
 impl CredentialFiles {
     /// The files that [`KEY_VARIABLE`] and [`HOSTS_VARIABLE`] name, read
     /// through `var`: none, or both.
     ///
-    /// A key without host keys is refused: a container is new for every
+    /// A key without host keys is never used: a container is new for every
     /// build, so an ssh left to trust the first key that a host shows would
     /// trust any host, every time.
-    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>> {
+    ///
+    /// # Errors
+    ///
+    /// When one of the two is set without the other.
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, Unpaired> {
         match (var(KEY_VARIABLE), var(HOSTS_VARIABLE)) {
             (None, None) => Ok(None),
             (Some(key), Some(known_hosts)) => Ok(Some(Self {
                 key: key.into(),
                 known_hosts: known_hosts.into(),
             })),
-            (Some(_), None) => bail!(
-                "{KEY_VARIABLE} is set and {HOSTS_VARIABLE} is not: name a file with the host \
-                 keys of the servers that the key is used with, for example the output of \
-                 `ssh-keyscan github.com`"
-            ),
-            (None, Some(_)) => bail!("{HOSTS_VARIABLE} is set and {KEY_VARIABLE} is not"),
+            (Some(_), None) => Err(Unpaired::KeyAlone),
+            (None, Some(_)) => Err(Unpaired::HostsAlone),
         }
     }
 
     /// Read the hosts' keys, and start an ssh-agent that has the key.
-    pub async fn load(&self) -> Result<Credential> {
-        let known_hosts = std::fs::read_to_string(&self.known_hosts)
-            .with_context(|| format!("reading the SSH host keys {}", self.known_hosts.display()))?;
-        let agent = Agent::start(&self.key).await?;
+    ///
+    /// # Errors
+    ///
+    /// When either file cannot be read, or the agent does not start with the
+    /// key.
+    pub async fn load(&self) -> Result<Credential, LoadError> {
+        let known_hosts =
+            std::fs::read_to_string(&self.known_hosts).map_err(|error| LoadError::HostKeys {
+                path: self.known_hosts.clone(),
+                error,
+            })?;
+        let agent = Agent::start(&self.key).await.map_err(LoadError::Agent)?;
         Ok(Credential { agent, known_hosts })
     }
 }
@@ -101,8 +159,12 @@ mod tests {
             panic!("loaded host keys that are not there");
         };
         assert!(
-            format!("{error:#}").contains("/nonexistent/known_hosts"),
-            "{error:#}"
+            matches!(&error, LoadError::HostKeys { path, .. } if path == &files.known_hosts),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("/nonexistent/known_hosts"),
+            "{error}"
         );
     }
 
@@ -123,12 +185,13 @@ mod tests {
                 known_hosts: "/h".into()
             })
         );
-        let said = format!("{:#}", named(Some("/k"), None).unwrap_err());
+        assert_eq!(named(Some("/k"), None), Err(Unpaired::KeyAlone));
+        assert_eq!(named(None, Some("/h")), Err(Unpaired::HostsAlone));
+        let said = Unpaired::KeyAlone.to_string();
         assert!(
             said.contains(HOSTS_VARIABLE) && said.contains("ssh-keyscan"),
             "{said}"
         );
-        assert!(named(None, Some("/h")).is_err());
     }
 
     #[tokio::test]
@@ -145,7 +208,11 @@ mod tests {
         assert_eq!(loaded.known_hosts, "github.com ssh-ed25519 AAAA\n");
         assert_eq!(agent::tests::listed(loaded.agent.socket()), key.listed);
         std::fs::write(&files.key, "not a key").unwrap();
-        let said = format!("{:#}", files.load().await.err().unwrap());
-        assert!(said.contains("ssh-privatekey"), "{said}");
+        let error = files.load().await.err().unwrap();
+        assert!(
+            matches!(&error, LoadError::Agent(StartError::Refused { key, .. }) if key == &files.key),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("ssh-privatekey"), "{error}");
     }
 }

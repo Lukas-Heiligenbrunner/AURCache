@@ -148,7 +148,7 @@ pub fn chroot_settings() -> Vec<SettingSpec> {
             description: "Memory one build may use before it is killed. Unset is unlimited.",
             category: "Build limits",
             applies: Applies::NextJob,
-            default: Builtin::Unset,
+            default: Builtin::Unlimited,
         },
         SettingSpec {
             key: keys::BUILD_SWAP_MAX,
@@ -171,7 +171,7 @@ pub fn chroot_settings() -> Vec<SettingSpec> {
                           unlimited.",
             category: "Build limits",
             applies: Applies::NextJob,
-            default: Builtin::Unset,
+            default: Builtin::Unlimited,
         },
         SettingSpec {
             key: keys::TOTAL_BUILD_MEMORY_MAX,
@@ -182,7 +182,7 @@ pub fn chroot_settings() -> Vec<SettingSpec> {
                           they use makes the kernel reclaim, then kill.",
             category: "Build limits",
             applies: Applies::Immediately,
-            default: Builtin::Unset,
+            default: Builtin::Unlimited,
         },
         SettingSpec {
             key: keys::TOTAL_BUILD_SWAP_MAX,
@@ -204,7 +204,7 @@ pub fn chroot_settings() -> Vec<SettingSpec> {
             description: "CPUs all builds may use between them. Unset, or 0, is unlimited.",
             category: "Build limits",
             applies: Applies::Immediately,
-            default: Builtin::Unset,
+            default: Builtin::Unlimited,
         },
         SettingSpec {
             key: keys::BUILD_DISK_MAX,

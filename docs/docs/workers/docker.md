@@ -167,10 +167,9 @@ neither `sudo` nor a build user, which the agent adds.
 
 `WORKER_GIT_SSH_KEY` names an SSH key for packages whose sources are in private
 repositories, and `WORKER_SSH_KNOWN_HOSTS` the host keys of the servers it is
-used with; set both or neither, as the worker refuses to start with a key and
-no host keys. The key is any private key `ssh-add` loads, without a
-passphrase, since there is no one to enter it. Nothing is generated, unlike
-on the chroot worker.
+used with. Set both or neither: the worker never uses a key without host keys.
+The key is any private key `ssh-add` loads, without a passphrase, since there
+is no one to enter it. Nothing is generated, unlike on the chroot worker.
 
 It is the worker's default key, which a build is offered unless its package's
 **Build SSH key** names another. The Docker worker holds no [named
@@ -217,15 +216,25 @@ the key anywhere already, that adds no reach; a fetch made that way is just
 not checked against your host keys.
 
 A build fetches such sources with `git` and `ssh`, which the builder image
-has. A `BUILDER_IMAGE` of your own needs `openssh` too, or every build that
-is given the key fails, saying so.
+has. A `BUILDER_IMAGE` of your own needs `openssh` too. Without it, a build
+goes ahead without the key, and its log says so and how to fix it.
+
+**A key that the worker cannot use is left out.** The worker loads the key
+once when it starts. If it cannot use the key, it logs a warning that says why
+and how to fix it, and then builds without the key. These are the causes:
+
+- `WORKER_GIT_SSH_KEY` without `WORKER_SSH_KNOWN_HOSTS`, or the other way round
+- a key file or a host keys file that the worker cannot read
+- a key protected by a passphrase (remove it with `ssh-keygen -p -N '' -f <key>`)
+- no OpenSSH beside the worker
+
+After you correct the cause, restart the worker.
 
 :::note Upgrading
-The Docker worker ignored `WORKER_GIT_SSH_KEY` before; it now acts on it, and
-a worker with the key set refuses to start without `WORKER_SSH_KNOWN_HOSTS`,
-without OpenSSH installed beside it, or with a key protected by a passphrase
-(remove it with `ssh-keygen -p -N '' -f <key>`). The same is true of the
-embedded worker in the [hybrid image](./hybrid.md).
+The 0.6.0 Docker worker ignored `WORKER_GIT_SSH_KEY`. It now uses the key,
+but only when it can: in each case above, and with a builder image without
+`openssh`, it builds without the key, as 0.6.0 did. The same is true of the embedded worker in the [hybrid
+image](./hybrid.md).
 :::
 
 ### Build trees are not kept

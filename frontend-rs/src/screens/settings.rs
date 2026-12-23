@@ -911,10 +911,19 @@ fn schedule_zone(server: Option<&Timezone>, viewer: &Timezone) -> ScheduleZone {
 #[cfg(test)]
 mod tests {
     use super::{
-        Editor, ScheduleNote, ScheduleZone, SettingRow, is_stored, schedule_note, schedule_zone,
+        Editor, ScheduleNote, ScheduleZone, SettingRow, SettingsSections, is_stored, schedule_note,
+        schedule_zone,
     };
-    use aurcache_client::{SchedulePreview, Setting, SettingSource, Timezone};
+    use crate::dates::DateStyle;
+    use aurcache_client::{
+        ApplicationSettings, SchedulePreview, Setting, SettingSource, SettingsEntry, Timezone,
+    };
+    use aurcache_common::settings::{LocalNetworkMode, Page};
+    use dioxus::core::{CapturedError, consume_context_from_scope};
+    use dioxus::history::{History, MemoryHistory};
     use dioxus::prelude::*;
+    use dioxus::router::components::HistoryProvider;
+    use std::rc::Rc;
 
     /// The editor the duration settings use.
     fn duration_editor() -> Editor {
@@ -1013,6 +1022,96 @@ mod tests {
         } = schedule_zone(None, &zone(Some("Europe/Paris"), 7200));
         assert!(!description.contains("timezone"), "{description}");
         assert_eq!(warning, None);
+    }
+
+    /// Every value as if stored for the server, so that each row offers its
+    /// controls.
+    fn stored() -> ApplicationSettings {
+        fn entry<T>(value: T) -> SettingsEntry<T> {
+            SettingsEntry {
+                value,
+                source: SettingSource::Global,
+            }
+        }
+        ApplicationSettings {
+            version_check_interval: entry(3600),
+            auto_update_schedule: entry(Some("@daily".to_string())),
+            job_timeout: entry(3600),
+            max_artifact_size: entry(1 << 30),
+            date_format: entry("ymd-pad-24".to_string()),
+            build_on_new_version: entry(true),
+            persistent_builddir: entry(false),
+            parse_network: entry(false),
+            build_ssh_key: entry("default".to_string()),
+            build_local_network: entry(LocalNetworkMode::Auto),
+        }
+    }
+
+    /// A router of its own for the page: the page links to others, and a link
+    /// panics without a router.
+    #[derive(Routable, Clone, PartialEq)]
+    enum PageRoute {
+        #[route("/settings")]
+        PageHarness {},
+    }
+
+    #[component]
+    fn PageHarness() -> Element {
+        rsx! {
+            SettingsSections {
+                settings: stored(),
+                schedule_zone: schedule_zone(None, &zone(None, 0)),
+                save: move |_| {},
+            }
+        }
+    }
+
+    /// The page with the contexts that the app provides above the router.
+    /// The date style is the default, without the request that the app makes
+    /// for the server's.
+    #[component]
+    fn PageApp() -> Element {
+        use_context_provider(|| Signal::new(DateStyle::default()));
+        crate::progress::use_jobs_provider();
+        rsx! {
+            HistoryProvider {
+                history: |_| Rc::new(MemoryHistory::with_initial_path("/settings")) as Rc<dyn History>,
+                Router::<PageRoute> {}
+            }
+        }
+    }
+
+    /// The first panic or error of a component of `dom`. Dioxus catches it and
+    /// renders the rest, so a test that only reads the HTML passes on a
+    /// partial page.
+    fn render_error(dom: &VirtualDom) -> Option<CapturedError> {
+        dom.in_runtime(|| consume_context_from_scope::<ErrorContext>(ScopeId::APP))
+            .and_then(|errors| errors.error())
+    }
+
+    /// The server's warning about a value that does not parse sends the
+    /// operator to this page for exactly the settings that it has a row for.
+    /// Each row names its variable, which is how this finds it.
+    #[test]
+    fn the_settings_that_say_they_are_here_are_here() {
+        let mut dom = VirtualDom::new(PageApp);
+        dom.rebuild_in_place();
+        if let Some(error) = render_error(&dom) {
+            panic!("the page did not render: {error}");
+        }
+        let html = dioxus_ssr::render(&dom);
+        for setting in Setting::ALL {
+            let on_this_page = setting.page() == Some(Page::Settings);
+            let Some(var) = setting.meta().env_name else {
+                assert!(!on_this_page, "{setting:?} has no variable to find it by");
+                continue;
+            };
+            assert_eq!(
+                html.contains(&format!("Set ${var} to pin")),
+                on_this_page,
+                "{setting:?}"
+            );
+        }
     }
 
     /// Reset clears a stored row. `Default` has no row to clear, and `Env` is

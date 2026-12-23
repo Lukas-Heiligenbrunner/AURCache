@@ -4,7 +4,7 @@
 use aurcache_activitylog::activity_utils::ActivityLog;
 use aurcache_activitylog::events::{Event, WorkerReport};
 use aurcache_common::api::log::WorkerRef;
-use aurcache_common::api::worker::WorkerConfigView;
+use aurcache_common::api::worker::{WorkerConfigView, short_fingerprint};
 use aurcache_common::digest::sha256_hex;
 use aurcache_common::worker_config::{
     ConfigSnapshot, EffectiveConfig, SettingDecl, SettingStatus, checked_changes,
@@ -152,7 +152,7 @@ pub async fn view(
         effective: worker
             .effective_config
             .as_deref()
-            .and_then(|json| parse_stored(json, id, "configuration report")),
+            .and_then(|json| parse_stored(json, worker, Blob::Report)),
         values,
     })
 }
@@ -165,11 +165,8 @@ pub async fn view(
 /// wrong" are different answers, and the page shows them differently.
 #[must_use]
 pub fn rejected_count(worker: &workers::Model) -> Option<i32> {
-    let report: EffectiveConfig = parse_stored(
-        worker.effective_config.as_deref()?,
-        worker.id,
-        "configuration report",
-    )?;
+    let report: EffectiveConfig =
+        parse_stored(worker.effective_config.as_deref()?, worker, Blob::Report)?;
     i32::try_from(
         report
             .settings
@@ -183,22 +180,61 @@ pub fn rejected_count(worker: &workers::Model) -> Option<i32> {
 /// What `worker` declared it accepts; nothing, when the stored declaration
 /// cannot be read.
 fn declaration(worker: &workers::Model) -> Vec<SettingDecl> {
-    parse_stored(&worker.settings_declaration, worker.id, "declaration").unwrap_or_default()
+    parse_stored(&worker.settings_declaration, worker, Blob::Declaration).unwrap_or_default()
 }
 
-/// Read one of the stored worker-configuration blobs, saying so rather than
+/// One of the configuration blobs stored for a worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blob {
+    /// The settings it accepts, stored at each registration.
+    Declaration,
+    /// What it runs, stored when it reports it.
+    Report,
+}
+
+impl Blob {
+    /// The warning for the blob of the worker `name` with the certificate
+    /// `fingerprint` that does not parse, because of `error`: what follows,
+    /// and how to replace the blob.
+    fn unreadable(self, name: &str, fingerprint: &str, error: &str) -> String {
+        // Two workers can share a name. The Workers page tells them apart by
+        // the head of the fingerprint.
+        let worker = format!("{name} ({})", short_fingerprint(fingerprint));
+        match self {
+            Self::Declaration => format!(
+                "The stored declaration of worker {worker} cannot be read: {error}. Until \
+                 the worker registers again, the server shows no settings for it and refuses \
+                 new values for them. The worker registers again when it or the server \
+                 restarts. To replace the declaration now, restart the worker."
+            ),
+            Self::Report => format!(
+                "The stored configuration report of worker {worker} cannot be read: \
+                 {error}. Until the worker reports again, the server shows no report for it. \
+                 The worker reports when it starts and when its configuration changes. To \
+                 replace the report now, restart the worker."
+            ),
+        }
+    }
+}
+
+/// Read one of `worker`'s stored configuration blobs, saying so rather than
 /// failing when it cannot be read.
-fn parse_stored<T: serde::de::DeserializeOwned>(json: &str, id: i32, what: &str) -> Option<T> {
+fn parse_stored<T: serde::de::DeserializeOwned>(
+    json: &str,
+    worker: &workers::Model,
+    blob: Blob,
+) -> Option<T> {
     serde_json::from_str(json)
         .map_err(|e| {
-            tracing::warn!("worker {id}'s stored {what} could not be read: {e}");
+            let warning = blob.unreadable(&worker.name, &worker.cert_fingerprint, &e.to_string());
+            tracing::warn!("{warning}");
         })
         .ok()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::config_revision;
+    use super::{Blob, config_revision};
     use std::collections::BTreeMap;
 
     /// The revision follows the values alone: equal sets agree whatever order
@@ -218,5 +254,16 @@ mod tests {
         c.insert("a".to_string(), "3".to_string());
         assert_ne!(config_revision(&a), config_revision(&c));
         assert_ne!(config_revision(&a), config_revision(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn an_unreadable_blob_names_the_worker_as_the_workers_page_does() {
+        assert_eq!(
+            Blob::Report.unreadable("builder", "0123456789abcdef0123", "EOF"),
+            "The stored configuration report of worker builder (0123456789ab) cannot be read: \
+             EOF. Until the worker reports again, the server shows no report for it. The worker \
+             reports when it starts and when its configuration changes. To replace the report \
+             now, restart the worker."
+        );
     }
 }

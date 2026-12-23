@@ -394,9 +394,12 @@ with the worker.
 
 `WORKER_SSH_KNOWN_HOSTS` is required with `WORKER_GIT_SSH_KEY`: a container
 is new for every build, so an ssh that accepts the first key that a host
-shows would accept any host. The worker loads the key once when it starts,
-so that a key that `ssh-add` refuses (one with a passphrase, for one) stops
-it there.
+shows would accept any host. The worker loads the key once when it starts.
+When it cannot use the key (no host keys, a key with a passphrase, no
+OpenSSH), the Kubernetes worker stops there. The Docker worker warns and
+builds without the key, because the 0.6.0 Docker worker ignored the key,
+and an upgrade must not stop it. On either worker, a build in an image
+without `ssh` goes ahead without the key, and its log says how to fix it.
 
 | Who, and what | Outcome |
 |---|---|

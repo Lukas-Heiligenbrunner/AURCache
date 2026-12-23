@@ -29,11 +29,20 @@ pub fn validate_name(name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{name:?} is not an SSH key name (expected a lowercase letter or digit, then up to \
-             {} more of those, `_` or `-`, such as `{DEFAULT}`)",
-            MAX_LEN - 1
+            "{name:?} is not an SSH key name (expected {})",
+            rule()
         ))
     }
+}
+
+/// What a name is made of, as a message that refuses one says it.
+#[must_use]
+pub fn rule() -> String {
+    format!(
+        "a lowercase letter or digit, then up to {} more of those, `_` or `-`, such as \
+         `{DEFAULT}`",
+        MAX_LEN - 1
+    )
 }
 
 #[cfg(test)]

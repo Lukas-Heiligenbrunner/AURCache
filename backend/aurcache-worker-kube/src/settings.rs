@@ -36,7 +36,7 @@ pub fn kube_settings() -> Vec<SettingSpec> {
                           much free.",
             category: "Build limits",
             applies: Applies::NextJob,
-            default: Builtin::Unset,
+            default: Builtin::Unlimited,
         },
         SettingSpec {
             key: keys::BUILD_CPUS,
@@ -50,7 +50,7 @@ pub fn kube_settings() -> Vec<SettingSpec> {
                           is unlimited.",
             category: "Build limits",
             applies: Applies::NextJob,
-            default: Builtin::Unset,
+            default: Builtin::Unlimited,
         },
         SettingSpec {
             key: keys::BUILD_DISK_MAX,
@@ -61,7 +61,7 @@ pub fn kube_settings() -> Vec<SettingSpec> {
                           so it is a bound and not a quota. Unset, or 0, is unlimited.",
             category: "Build limits",
             applies: Applies::NextJob,
-            default: Builtin::Unset,
+            default: Builtin::Unlimited,
         },
         SettingSpec {
             key: keys::SCHEDULE_TIMEOUT,

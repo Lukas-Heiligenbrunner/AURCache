@@ -1,6 +1,11 @@
 use std::str::FromStr;
 
 pub trait ParseSetting: Sized + Clone {
+    /// The value `s` stands for.
+    ///
+    /// # Errors
+    /// What a value must be, such as `expected a whole number`, without the
+    /// value itself: the warning that shows it names the value already.
     fn parse_setting(s: &str) -> Result<Self, String>;
 }
 /// A span of time above zero, written as a duration (`1h`, `90m`, `1h30m`, or
@@ -15,7 +20,7 @@ impl ParseSetting for Seconds {
     fn parse_setting(s: &str) -> Result<Self, String> {
         aurcache_common::settings::parse_positive_duration(s)
             .map(Seconds)
-            .ok_or_else(|| format!("expected a duration above zero such as 1h, got {s:?}"))
+            .ok_or_else(|| "expected a duration above zero such as 1h".to_string())
     }
 }
 
@@ -30,7 +35,7 @@ impl ParseSetting for ByteSize {
     fn parse_setting(s: &str) -> Result<Self, String> {
         aurcache_common::settings::parse_positive_size(s)
             .map(ByteSize)
-            .ok_or_else(|| format!("expected a size above zero such as 20G, got {s:?}"))
+            .ok_or_else(|| "expected a size above zero such as 20G".to_string())
     }
 }
 
@@ -46,13 +51,21 @@ pub struct SshKeyName(pub String);
 
 impl ParseSetting for SshKeyName {
     fn parse_setting(s: &str) -> Result<Self, String> {
-        aurcache_common::ssh_key::validate_name(s).map(|()| Self(s.to_string()))
+        aurcache_common::ssh_key::validate_name(s)
+            .map(|()| Self(s.to_string()))
+            .map_err(|_| {
+                format!(
+                    "expected an SSH key name, made of {}",
+                    aurcache_common::ssh_key::rule()
+                )
+            })
     }
 }
 
 impl ParseSetting for aurcache_common::settings::LocalNetworkMode {
     fn parse_setting(s: &str) -> Result<Self, String> {
         s.parse()
+            .map_err(|_| "expected auto, on or off".to_string())
     }
 }
 
@@ -67,6 +80,7 @@ impl ParseSetting for bool {
     /// Rust's `true`/`false` — `BUILD_ON_NEW_VERSION=1` should work.
     fn parse_setting(s: &str) -> Result<Self, String> {
         aurcache_common::settings::parse_boolean(s)
+            .map_err(|_| "expected true or false (or yes/no, on/off, 1/0)".to_string())
     }
 }
 

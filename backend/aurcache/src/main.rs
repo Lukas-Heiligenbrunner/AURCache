@@ -196,9 +196,7 @@ async fn main() {
     let auto_update_handle = start_auto_update_job(services.clone());
 
     // Detached rather than selected on below: with ranking off there is no task.
-    if let Err(e) = mirrorlist::start_ranking(activity.clone()) {
-        warn!("mirror_rank job not properly configured: {e}");
-    }
+    mirrorlist::start_ranking(activity.clone());
 
     // Reclaim build jobs whose remote worker went silent (lease liveness).
     let lease_reaper_handle = start_lease_reaper(db.clone(), activity.clone());

@@ -163,7 +163,12 @@ fn prune_cutoff(now: i64, keep_secs: u64) -> i64 {
 /// whole reason it is stored.
 fn render(row: logs::Model) -> LogEntry {
     let data = serde_json::from_str(&row.data).unwrap_or_else(|e| {
-        tracing::warn!("log entry {} has an unreadable payload: {e}", row.id);
+        tracing::debug!(
+            "Log entry {} has a payload that cannot be read: {e}. The Logs page shows the message \
+             that was stored with it, without links. This is harmless, and nothing needs to be \
+             done.",
+            row.id
+        );
         serde_json::Value::Null
     });
     LogEntry {

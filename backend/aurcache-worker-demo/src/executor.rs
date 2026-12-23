@@ -22,7 +22,7 @@ use aurcache_worker_core::report::{self, Exit};
 /// From `DEMO_BUILD_SECS` (default 3s): long enough to watch a build move
 /// through the queue UI, short enough that dependency fan-out stays lively.
 fn fake_build_time() -> Duration {
-    env_duration("DEMO_BUILD_SECS").unwrap_or(Duration::from_secs(3))
+    env_duration("DEMO_BUILD_SECS", Duration::from_secs(3))
 }
 
 /// Builds nothing, convincingly and quickly. Holds no machine state: every
