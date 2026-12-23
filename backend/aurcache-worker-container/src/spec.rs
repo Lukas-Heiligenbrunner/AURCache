@@ -85,6 +85,7 @@ mod tests {
             timeout_secs: None,
             expected_version: String::new(),
             ssh_key: None,
+            local_network: None,
         }
     }
 

@@ -800,6 +800,7 @@ pub async fn get_package(
         dependents,
         has_patch,
         orphaned_at: pkg.orphaned_at,
+        source_host: pkg.source_host,
     };
 
     Ok(Json(ext_pkg))

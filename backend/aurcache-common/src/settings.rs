@@ -49,6 +49,64 @@ pub struct ApplicationSettings {
     /// server that does not send it, which is what such a server's builds get.
     #[serde(default = "default_build_ssh_key")]
     pub build_ssh_key: SettingsEntry<String>,
+    /// Whether this package's builds may reach the local network. See
+    /// [`Setting::BuildLocalNetwork`]. Read as the built-in default from a
+    /// server that does not send it.
+    #[serde(default = "default_build_local_network")]
+    pub build_local_network: SettingsEntry<LocalNetworkMode>,
+}
+
+/// [`Setting::BuildLocalNetwork`]'s built-in default, as a resolved entry.
+fn default_build_local_network() -> SettingsEntry<LocalNetworkMode> {
+    SettingsEntry {
+        value: LocalNetworkMode::Auto,
+        source: SettingSource::Default,
+    }
+}
+
+/// Whether a package's builds may reach the local network: the values of
+/// [`Setting::BuildLocalNetwork`].
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LocalNetworkMode {
+    On,
+    Off,
+    /// When the package comes from a git repository on the local network.
+    /// Also how a client reads a value that it does not know, from a newer
+    /// server: the server, not the client, applies the setting. Last, as
+    /// serde wants it.
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl LocalNetworkMode {
+    /// Every value, in the order that a choice lists them.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::On, Self::Off];
+
+    /// The value as the setting stores it.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for LocalNetworkMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            other => Err(format!("expected auto, on or off, got {other:?}")),
+        }
+    }
 }
 
 /// [`Setting::BuildSshKey`]'s built-in default, as a resolved entry.
@@ -89,6 +147,7 @@ pub enum Setting {
     PacmanConf,
     ParseNetwork,
     BuildSshKey,
+    BuildLocalNetwork,
 }
 
 /// Keys of settings that no longer exist, which may still be stored or dumped.
@@ -135,7 +194,7 @@ impl Setting {
     /// separately: two lists drift, and a setting served by `GET /settings`
     /// but unknown to `PATCH /settings/<key>` cannot be changed through the
     /// API at all.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::VersionCheckInterval,
         Self::AutoUpdateSchedule,
         Self::BuildOnNewVersion,
@@ -147,6 +206,7 @@ impl Setting {
         Self::PacmanConf,
         Self::ParseNetwork,
         Self::BuildSshKey,
+        Self::BuildLocalNetwork,
     ];
 
     /// This setting's stable key, environment variable, built-in default and
@@ -271,6 +331,17 @@ impl Setting {
                 default: crate::ssh_key::DEFAULT,
                 scope: Scope::Package,
             },
+            // Whether a build may reach the local network past the worker's
+            // build network policy. `auto` lets the builds of a package from a
+            // git repository on the local network through: those are the
+            // operator's own, while an AUR package is the one that might
+            // probe the network. See design/implemented/build-local-network.md.
+            Self::BuildLocalNetwork => SettingsMeta {
+                key: "build_local_network",
+                env_name: Some("BUILD_LOCAL_NETWORK"),
+                default: "auto",
+                scope: Scope::Package,
+            },
         }
     }
 
@@ -324,6 +395,7 @@ impl Setting {
             // Empty inherits; see `empty_inherits`.
             Self::BuildSshKey if value.is_empty() => Ok(()),
             Self::BuildSshKey => crate::ssh_key::validate_name(value),
+            Self::BuildLocalNetwork => value.parse::<LocalNetworkMode>().map(|_| ()),
             Self::DateFormat | Self::MakepkgConf | Self::PacmanConf => Ok(()),
         }
     }
@@ -388,8 +460,8 @@ mod tests {
         assert!(setting.validate(" default").is_err());
     }
 
-    /// Settings from a server that does not send `build_ssh_key` still read,
-    /// as the built-in default.
+    /// Settings from a server that does not send `build_ssh_key` or
+    /// `build_local_network` still read, as the built-in defaults.
     #[test]
     fn settings_without_an_ssh_key_read_as_the_default() {
         let entry = |value: &str| format!(r#"{{"value":{value},"source":"default"}}"#);
@@ -405,6 +477,32 @@ mod tests {
         let settings: ApplicationSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(settings.build_ssh_key, default_build_ssh_key());
         assert_eq!(settings.build_ssh_key.value, "default");
+        assert_eq!(settings.build_local_network, default_build_local_network());
+    }
+
+    /// Only the three values are stored; any other spelling is refused, and
+    /// settings from a server that does not send the field read as `auto`.
+    /// A client reads a value that it does not know as `auto` too.
+    #[test]
+    fn the_local_network_setting_takes_three_values() {
+        let setting = Setting::BuildLocalNetwork;
+        for mode in LocalNetworkMode::ALL {
+            let valid = mode.as_str();
+            assert_eq!(setting.validate(valid), Ok(()));
+            assert_eq!(valid.parse::<LocalNetworkMode>(), Ok(mode));
+            assert_eq!(serde_json::to_string(&mode).unwrap(), format!("{valid:?}"));
+        }
+        assert_eq!(
+            serde_json::from_str::<LocalNetworkMode>(r#""lan_only""#).unwrap(),
+            LocalNetworkMode::Auto
+        );
+        for invalid in ["", "true", "On", " on", "yes"] {
+            assert!(setting.validate(invalid).is_err(), "{invalid:?}");
+        }
+        assert_eq!(
+            default_build_local_network().value.as_str(),
+            setting.meta().default
+        );
     }
 
     /// A duration is checked before it is stored, and zero is refused: it
@@ -453,6 +551,7 @@ mod tests {
                 Setting::PacmanConf => 8,
                 Setting::ParseNetwork => 9,
                 Setting::BuildSshKey => 10,
+                Setting::BuildLocalNetwork => 11,
             }
         }
 

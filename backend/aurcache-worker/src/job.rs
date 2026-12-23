@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use aurcache_common::api::activity::Severity;
-use aurcache_common::worker::{BuildOutcome, CompleteReport, JobDescriptor};
+use aurcache_common::worker::{BuildOutcome, CompleteReport, JobDescriptor, LocalNetwork};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ use aurcache_worker_core::{artifacts, report};
 
 use crate::build::{self, Access, BindMount};
 use crate::build_deps;
-use crate::build_firewall::{self, BuildNetwork, Claim, Opened};
+use crate::build_firewall::{self, BuildNetwork, Claim, Opened, Refusal};
 use crate::cache::Cache;
 use crate::cgroup::{self, BuildCgroup, BuildLimits, Dropped, Hierarchy, Scope};
 use crate::chroots::Lease;
@@ -938,6 +938,7 @@ async fn execute_build_process(
                 allow: ctx.cfg.build_allow.clone(),
                 pacman_conf: ctx.pacman.build.clone(),
                 mirrorlist: claimed.mirrorlist.clone(),
+                local_network: local_network(&claimed.job),
             },
         )
         .await
@@ -945,6 +946,23 @@ async fn execute_build_process(
     let network = match opened {
         Opened::Off => None,
         Opened::Enforced(rules) => {
+            match claimed.job.local_network {
+                Some(LocalNetwork::Reachable) => {
+                    let line = "[worker] network: this build may reach the local network \
+                                (the build_local_network setting)\n";
+                    log(client, build_id, line).await;
+                }
+                None => {
+                    if let Some(warning) = ctx.network.old_server_warning() {
+                        tracing::warn!("{warning}");
+                    }
+                    let line = "[worker] network: this build may reach the local network, as \
+                                its server is older than 0.7.0. Upgrade the server to keep \
+                                builds off it\n";
+                    log(client, build_id, line).await;
+                }
+                Some(LocalNetwork::Refused) => {}
+            }
             for skipped in rules.skipped() {
                 log(
                     client,
@@ -984,7 +1002,7 @@ async fn execute_build_process(
     // Whatever came of it: a build that failed to start was refused
     // connections all the same, and they are often why.
     if let Some(rules) = network {
-        log_refusals(client, build_id, &rules.close().await).await;
+        log_refusals(client, &claimed.job, &rules.close().await).await;
     }
     let ran = ran?;
 
@@ -1170,22 +1188,64 @@ async fn run_in_cgroup(
 
 /// Say in the build's log what the network policy refused it, which is
 /// otherwise only an error somewhere above.
-async fn log_refusals(client: &WorkerClient, build_id: i32, refused: &[String]) {
+async fn log_refusals(client: &WorkerClient, job: &JobDescriptor, refused: &[Refusal]) {
+    let Some(msg) = refusals_message(job, refused) else {
+        return;
+    };
+    tracing::info!(
+        "build {}: {} destination(s) refused",
+        job.build_id,
+        refused.len()
+    );
+    log(client, job.build_id, &msg).await;
+}
+
+/// What `job`'s build may reach of the local network. A job without the
+/// field comes from a server older than 0.7.0, whose builds reached the
+/// local network: they still do.
+fn local_network(job: &JobDescriptor) -> LocalNetwork {
+    job.local_network.unwrap_or(LocalNetwork::Reachable)
+}
+
+/// What the build's log says about the destinations that the policy refused
+/// `job`'s build, if any.
+///
+/// A build that its server held to the policy also gets how to let the
+/// package's builds reach the local network, when anything else than
+/// loopback and the worker protocol was refused: the setting opens neither.
+/// A server that sends no answer has no such setting.
+fn refusals_message(job: &JobDescriptor, refused: &[Refusal]) -> Option<String> {
     /// Enough to see the pattern; a build retrying one host does not need
     /// every attempt listed.
     const SHOWN: usize = 20;
     if refused.is_empty() {
-        return;
+        return None;
     }
     let mut msg = String::from("\n[worker] the build network policy refused connections to:\n");
-    for line in refused.iter().take(SHOWN) {
-        msg.push_str(&format!("[worker]   {line}\n"));
+    for refusal in refused.iter().take(SHOWN) {
+        msg.push_str(&format!(
+            "[worker]   {}\n",
+            build_firewall::explain(refusal)
+        ));
     }
     if refused.len() > SHOWN {
         msg.push_str(&format!("[worker]   and {} more\n", refused.len() - SHOWN));
     }
-    tracing::info!("build {build_id}: {} destination(s) refused", refused.len());
-    log(client, build_id, &msg).await;
+    if job.local_network == Some(LocalNetwork::Refused)
+        && refused
+            .iter()
+            .any(|r| !r.is_loopback() && !r.is_worker_protocol)
+    {
+        msg.push_str(&format!(
+            "[worker] this package's builds may not reach the local network. A package \
+             that tries to may be probing your network. Only for a package that you trust, \
+             such as one from your own repository, set its build_local_network setting to \
+             on: on the package's page in AURCache, under Build config, or with `aurcli raw \
+             PATCH /package/{}/settings/build_local_network --body '{{\"value\": \"on\"}}'`\n",
+            job.pkgbase
+        ));
+    }
+    Some(msg)
 }
 
 /// Classify the process outcome and collect its final resource measurements.
@@ -1465,6 +1525,62 @@ mod tests {
         }
     }
 
+    fn refusal(addr: &str) -> Refusal {
+        Refusal {
+            addr: addr.parse().unwrap(),
+            protocol: "tcp".to_string(),
+            port: 3000,
+            is_worker_protocol: false,
+        }
+    }
+
+    /// The setting is named to a build that its server held to the policy
+    /// and that was refused more than loopback and the worker protocol,
+    /// which the setting does not open; never to one from a server without
+    /// the setting.
+    #[test]
+    fn a_refused_local_address_names_the_setting_when_the_server_has_it() {
+        let names_setting = |local_network, refused: &[Refusal]| {
+            let job = JobDescriptor {
+                local_network,
+                ..job("hello", false)
+            };
+            refusals_message(&job, refused)
+                .map(|msg| msg.contains("/package/hello/settings/build_local_network"))
+        };
+        let lan = [refusal("192.168.1.5")];
+        assert_eq!(names_setting(Some(LocalNetwork::Refused), &lan), Some(true));
+        assert_eq!(names_setting(None, &lan), Some(false));
+        assert_eq!(
+            names_setting(Some(LocalNetwork::Refused), &[refusal("127.0.0.1")]),
+            Some(false)
+        );
+        assert_eq!(names_setting(Some(LocalNetwork::Refused), &[]), None);
+        let protocol = Refusal {
+            is_worker_protocol: true,
+            ..refusal("192.168.1.2")
+        };
+        assert_eq!(
+            names_setting(Some(LocalNetwork::Refused), &[protocol]),
+            Some(false)
+        );
+    }
+
+    /// A job from a server older than 0.7.0 reaches the local network, as
+    /// builds did with 0.6.0. A newer server's answer holds.
+    #[test]
+    fn a_job_without_an_answer_reaches_the_local_network() {
+        let with = |answer| {
+            local_network(&JobDescriptor {
+                local_network: answer,
+                ..job("hello", false)
+            })
+        };
+        assert_eq!(with(None), LocalNetwork::Reachable);
+        assert_eq!(with(Some(LocalNetwork::Reachable)), LocalNetwork::Reachable);
+        assert_eq!(with(Some(LocalNetwork::Refused)), LocalNetwork::Refused);
+    }
+
     /// Whether a build from a job of `ssh_key`, on a worker whose default
     /// agent is at `socket`, reaches the agent: through its `makepkg.conf` and
     /// through a mount into its chroot. Both or neither; asserted here.
@@ -1630,6 +1746,7 @@ mod tests {
             timeout_secs: None,
             expected_version: "1-1".to_string(),
             ssh_key: None,
+            local_network: None,
         }
     }
 

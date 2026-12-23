@@ -533,11 +533,16 @@ async fn persist_plan(
     plan: AddPlan,
 ) -> anyhow::Result<Vec<String>> {
     let AddPlan { packages, edges } = plan;
+    // Before the transaction: a lookup can take seconds.
+    let mut hosts = Vec::with_capacity(packages.len());
+    for pkg in &packages {
+        hosts.push(crate::source_host::decide(&pkg.source_data).await);
+    }
     let txn = db.begin().await?;
 
     let mut ids: HashMap<String, i32> = HashMap::new();
     let mut added_order: Vec<String> = Vec::with_capacity(packages.len());
-    for pkg in packages {
+    for (pkg, source_host) in packages.into_iter().zip(hosts) {
         let model = packages::ActiveModel {
             // `name` stores the pkgbase; this codebase keeps one row per package
             // base and tracks split package names separately.
@@ -551,6 +556,7 @@ async fn persist_plan(
             split_packages: Set(pkg.split_packages),
             provides: Set(pkg.provides),
             patch: Set(pkg.patch),
+            source_host: Set(source_host),
             ..Default::default()
         };
         let inserted = model.insert(&txn).await?;
@@ -616,7 +622,7 @@ mod tests {
     use super::{
         AddContext, AddPlan, PlannedEdge, PlannedPackage, persist_plan, set_directly_requested,
     };
-    use aurcache_db::packages::{self, SourceData};
+    use aurcache_db::packages::{self, GitSourceSpec, SourceData, SourceHost};
     use sea_orm::{EntityTrait, PaginatorTrait};
 
     /// A plan whose tracked dependency was deleted before it is written, as a
@@ -650,6 +656,54 @@ mod tests {
 
         assert!(failed.is_err(), "added app without its dependency");
         assert_eq!(packages::Entity::find().count(&db).await.unwrap(), 0);
+    }
+
+    /// An added git package records where its repository is, so that its
+    /// jobs need not resolve the host; an AUR package records nothing.
+    #[tokio::test]
+    async fn an_added_git_package_records_where_its_repository_is() {
+        let db = aurcache_db::testing::memory_db().await;
+        let context = AddContext {
+            platforms: "x86_64".parse().unwrap(),
+            build_flags: Default::default(),
+        };
+        let planned = |pkgbase: &str, source_data| PlannedPackage {
+            pkgbase: pkgbase.to_string(),
+            version: "1.0-1".to_string(),
+            source_data,
+            patch: None,
+            split_packages: None,
+            provides: None,
+            directly_requested: true,
+        };
+        let git = |url: &str| SourceData::Git {
+            spec: GitSourceSpec {
+                url: url.to_string(),
+                r#ref: "main".to_string(),
+                subfolder: String::new(),
+            },
+        };
+        let plan = AddPlan {
+            packages: vec![
+                planned("aur", SourceData::Aur { name: "aur".into() }),
+                planned("lan", git("https://192.168.1.5/me/lan.git")),
+                planned("public", git("https://203.0.113.7/them/public.git")),
+            ],
+            edges: Vec::new(),
+        };
+
+        persist_plan(&db, &context, "lan", plan).await.unwrap();
+
+        let rows = packages::Entity::find().all(&db).await.unwrap();
+        let host = |name: &str| {
+            rows.iter()
+                .find(|pkg| pkg.name == name)
+                .unwrap()
+                .source_host
+        };
+        assert_eq!(host("aur"), None);
+        assert_eq!(host("lan"), Some(SourceHost::Local));
+        assert_eq!(host("public"), Some(SourceHost::Remote));
     }
 
     /// Requesting a tracked package that was deleted since the add found it

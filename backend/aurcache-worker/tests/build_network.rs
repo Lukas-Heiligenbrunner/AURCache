@@ -16,6 +16,7 @@
 //! way the worker keeps a build's container there (`--keep-unit`). Pacman runs
 //! as that root, and so does code that its dependencies leave for root.
 
+use aurcache_common::worker::LocalNetwork;
 use aurcache_worker::build_firewall::{
     BuildNetwork, Cause, Claim, Inputs, Mode, Opened, ServerHosts, Status, Table,
 };
@@ -279,6 +280,7 @@ impl PacmanConf {
             allow: Vec::new(),
             pacman_conf: self.path.clone(),
             mirrorlist: None,
+            local_network: LocalNetwork::Refused,
         }
     }
 
@@ -475,7 +477,7 @@ async fn root_in_a_builds_container_is_held_by_its_cgroup() {
     let refused = rules.close().await;
     let reported = |listener: &Listener| {
         let needle = format!("{}/tcp", listener.addr);
-        refused.iter().any(|r| r.contains(&needle))
+        refused.iter().any(|r| r.to_string().contains(&needle))
     };
     for listener in [
         &protocol,
@@ -629,7 +631,7 @@ async fn a_routed_repositorys_host_is_reached_only_at_the_repository() {
     let refused = rules.close().await;
     let needle = format!("{}/tcp", api.addr);
     assert!(
-        refused.iter().any(|r| r.contains(&needle)),
+        refused.iter().any(|r| r.to_string().contains(&needle)),
         "the refusal of {} is not reported: {refused:#?}",
         api.addr
     );
@@ -749,6 +751,366 @@ async fn a_build_opened_while_another_runs_leaves_it_held() {
     let _ = next_rules.close().await;
     let _ = rules.close().await;
     drop(lan);
+}
+
+/// What `build` reaches of `targets`: the checks of those targets alone, and
+/// what the build was refused.
+async fn probe_build(
+    network: &BuildNetwork,
+    hierarchy: &Hierarchy,
+    build: BuildOf<'_>,
+    targets: &[String],
+) -> ProbedBuild {
+    let cgroup = hierarchy
+        .for_build(build.id, &BuildLimits::default())
+        .expect("creating the build cgroup")
+        .cgroup;
+    let rules = network
+        .open(
+            build.id,
+            Some(&cgroup),
+            Inputs {
+                local_network: build.local_network,
+                ..build.conf.inputs()
+            },
+        )
+        .await
+        .expect("loading the build's rules")
+        .rules()
+        .expect("rules, with the policy enforced");
+    let probed = probe_in(&cgroup, targets);
+    let names: Vec<&str> = targets
+        .iter()
+        .filter_map(|target| target.split_once('=').map(|(name, _)| name))
+        .collect();
+    let results = probed
+        .results
+        .into_iter()
+        .filter(|(check, _)| names.contains(&check.as_str()))
+        .collect();
+    let refused = rules
+        .close()
+        .await
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    ProbedBuild {
+        results,
+        refused,
+        output: probed.output,
+    }
+}
+
+/// One build to probe: its id, its `pacman.conf`, and what its job says
+/// about the local network.
+struct BuildOf<'a> {
+    id: i32,
+    conf: &'a PacmanConf,
+    local_network: LocalNetwork,
+}
+
+/// What [`probe_build`] got.
+struct ProbedBuild {
+    results: BTreeMap<String, String>,
+    /// Each refusal, `address:port/protocol`.
+    refused: Vec<String>,
+    output: String,
+}
+
+/// The table of [`a_build_with_the_local_network_reaches_it_but_loopback`]'s
+/// output DNAT.
+const NAT_TABLE: &str = "aurcache_test_nat";
+
+/// A build whose package may reach the local network reaches a private
+/// address, the worker's link, the server's host on another port than the
+/// repository, and the worker host's own address. It does not reach the
+/// worker protocol, nor a service on loopback, even through an output DNAT
+/// that turns another destination into one of them. A build of the same
+/// worker without access is refused all of them but the repository.
+#[tokio::test]
+#[ignore = "restructures the caller's cgroup, adds nftables tables and a network namespace; run in a privileged container"]
+async fn a_build_with_the_local_network_reaches_it_but_loopback() {
+    let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
+    let lan = Lan::up();
+    // Private addresses on the LAN's host, routed to it over the link.
+    run_ip("-n aurcache-lan addr add 10.123.0.5/32 dev lo");
+    run_ip("route add 10.123.0.5/32 via 203.0.113.5");
+    run_ip("route add 10.123.0.6/32 via 203.0.113.5");
+    run_ip("route add 10.123.0.7/32 via 203.0.113.5");
+    let [private, link_v4, link_v6, protocol, api, repo] = lan.listen_on([
+        "10.123.0.5",
+        "203.0.113.5",
+        "2001:db8:113::5",
+        "198.51.100.7",
+        "198.51.100.7",
+        "198.51.100.7",
+    ]);
+    // The worker host's own address on the link, and services on loopback.
+    let worker_host = listen("203.0.113.1:0");
+    let on_loopback = listen("127.0.0.2:0");
+    let on_loopback_v6 = listen("[::1]:0");
+    // Each of these, at the port of a service on loopback or of the worker
+    // protocol, leads to it: 2001:db8:100::8 is routed through the LAN host.
+    let nat = format!("10.123.0.6:{}", on_loopback.port());
+    let nat_v6 = format!("[2001:db8:100::8]:{}", on_loopback_v6.port());
+    let nat_protocol = format!("10.123.0.7:{}", protocol.port());
+    nft_load(&format!(
+        "table inet {NAT_TABLE} {{\n\tchain output {{\n\t\ttype nat hook output priority -100;\n\
+         \t\tip daddr 10.123.0.6 tcp dport {} dnat ip to {}\n\
+         \t\tip6 daddr 2001:db8:100::8 tcp dport {} dnat ip6 to {}\n\
+         \t\tip daddr 10.123.0.7 tcp dport {} dnat ip to {}\n\t}}\n}}\n",
+        on_loopback.port(),
+        on_loopback.addr,
+        on_loopback_v6.port(),
+        on_loopback_v6.addr,
+        protocol.port(),
+        protocol.addr,
+    ));
+    let conf = pacman_conf_at(repo.addr);
+    let server = ServerHosts {
+        protocol: Some(Endpoint {
+            host: protocol.addr.ip().to_string(),
+            port: protocol.port(),
+        }),
+        ..conf.server()
+    };
+    let network = enforced(Table::for_worker("10ca1"), &hierarchy, server).await;
+    let targets = [
+        private.target("private"),
+        link_v4.target("link-v4"),
+        link_v6.target("link-v6"),
+        protocol.target("worker-protocol"),
+        api.target("server-api"),
+        repo.target("repository"),
+        worker_host.target("worker-host"),
+        on_loopback.target("loopback"),
+        on_loopback_v6.target("loopback-v6"),
+        format!("loopback-after-nat={nat}"),
+        format!("loopback-v6-after-nat={nat_v6}"),
+        format!("worker-protocol-after-nat={nat_protocol}"),
+    ];
+
+    let with = probe_build(
+        &network,
+        &hierarchy,
+        BuildOf {
+            id: 4848,
+            conf: &conf,
+            local_network: LocalNetwork::Reachable,
+        },
+        &targets,
+    )
+    .await;
+    let without = probe_build(
+        &network,
+        &hierarchy,
+        BuildOf {
+            id: 4849,
+            conf: &conf,
+            local_network: LocalNetwork::Refused,
+        },
+        &targets,
+    )
+    .await;
+
+    let open_but_loopback = |open: &'static str| {
+        wanted(&[
+            Want {
+                check: "private",
+                got: open,
+            },
+            Want {
+                check: "link-v4",
+                got: open,
+            },
+            Want {
+                check: "link-v6",
+                got: open,
+            },
+            Want {
+                check: "worker-protocol",
+                got: "refused",
+            },
+            Want {
+                check: "server-api",
+                got: open,
+            },
+            Want {
+                check: "repository",
+                got: "open",
+            },
+            Want {
+                check: "worker-host",
+                got: open,
+            },
+            Want {
+                check: "loopback",
+                got: "refused",
+            },
+            Want {
+                check: "loopback-v6",
+                got: "refused",
+            },
+            Want {
+                check: "loopback-after-nat",
+                got: "refused",
+            },
+            Want {
+                check: "loopback-v6-after-nat",
+                got: "refused",
+            },
+            Want {
+                check: "worker-protocol-after-nat",
+                got: "refused",
+            },
+        ])
+    };
+    assert_eq!(with.results, open_but_loopback("open"), "{}", with.output);
+    assert_eq!(
+        without.results,
+        open_but_loopback("refused"),
+        "{}",
+        without.output
+    );
+
+    // A refusal is recorded at the destination that the build asked for.
+    let after_nat = [&nat, &nat_v6, &nat_protocol].map(|target| format!("{target}/tcp"));
+    let mut expected: Vec<String> = [&protocol, &on_loopback, &on_loopback_v6]
+        .iter()
+        .map(|listener| format!("{}/tcp", listener.addr))
+        .chain(after_nat.clone())
+        .collect();
+    expected.sort();
+    let mut refused = with.refused.clone();
+    refused.sort();
+    assert_eq!(refused, expected, "{}", with.output);
+    for needle in [
+        &private,
+        &link_v4,
+        &link_v6,
+        &protocol,
+        &api,
+        &worker_host,
+        &on_loopback,
+        &on_loopback_v6,
+    ]
+    .iter()
+    .map(|listener| format!("{}/tcp", listener.addr))
+    .chain(after_nat)
+    {
+        assert!(
+            without.refused.contains(&needle),
+            "the refusal of {needle} is not reported: {:#?}",
+            without.refused
+        );
+    }
+    let deleted = Command::new("nft")
+        .args(["delete", "table", "inet", NAT_TABLE])
+        .status()
+        .expect("running nft");
+    assert!(deleted.success());
+    drop(lan);
+}
+
+/// A build that may reach the local network is refused a worker protocol on
+/// an IPv6 address, and the refusal is recorded. The server's other ports
+/// there stay reachable.
+#[tokio::test]
+#[ignore = "restructures the caller's cgroup, adds nftables tables and a network namespace; run in a privileged container"]
+async fn a_build_with_the_local_network_is_refused_an_ipv6_worker_protocol() {
+    let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
+    let lan = Lan::up();
+    let [protocol, api] = lan.listen_on(["2001:db8:100::7", "2001:db8:100::7"]);
+    let repo = listen("127.0.0.1:0");
+    let conf = pacman_conf(repo.port());
+    let server = ServerHosts {
+        protocol: Some(Endpoint {
+            host: protocol.addr.ip().to_string(),
+            port: protocol.port(),
+        }),
+        ..conf.server()
+    };
+    let network = enforced(Table::for_worker("1b6"), &hierarchy, server).await;
+    let with = probe_build(
+        &network,
+        &hierarchy,
+        BuildOf {
+            id: 5050,
+            conf: &conf,
+            local_network: LocalNetwork::Reachable,
+        },
+        &[protocol.target("worker-protocol"), api.target("server-api")],
+    )
+    .await;
+    let want = wanted(&[
+        Want {
+            check: "worker-protocol",
+            got: "refused",
+        },
+        Want {
+            check: "server-api",
+            got: "open",
+        },
+    ]);
+    assert_eq!(with.results, want, "{}", with.output);
+    assert_eq!(
+        with.refused,
+        [format!("{}/tcp", protocol.addr)],
+        "{}",
+        with.output
+    );
+    drop(lan);
+}
+
+/// A worker protocol on the repository's `address:port`, as behind one TLS
+/// passthrough: the allowlist accepts it first, so a build that may reach
+/// the local network still reaches its repository.
+#[tokio::test]
+#[ignore = "restructures the caller's cgroup, adds nftables tables and a network namespace; run in a privileged container"]
+async fn a_worker_protocol_on_the_repositorys_endpoint_stays_reachable() {
+    let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
+    let lan = Lan::up();
+    let [repo] = lan.listen_on(["198.51.100.7"]);
+    let conf = pacman_conf_at(repo.addr);
+    let server = ServerHosts {
+        protocol: Some(Endpoint {
+            host: repo.addr.ip().to_string(),
+            port: repo.port(),
+        }),
+        ..conf.server()
+    };
+    let network = enforced(Table::for_worker("5a4e"), &hierarchy, server).await;
+    let with = probe_build(
+        &network,
+        &hierarchy,
+        BuildOf {
+            id: 5151,
+            conf: &conf,
+            local_network: LocalNetwork::Reachable,
+        },
+        &[repo.target("repository")],
+    )
+    .await;
+    let want = wanted(&[Want {
+        check: "repository",
+        got: "open",
+    }]);
+    assert_eq!(with.results, want, "{}", with.output);
+    assert!(with.refused.is_empty(), "{:#?}", with.refused);
+    drop(lan);
+}
+
+/// Load `script` with `nft -f`.
+fn nft_load(script: &str) {
+    let mut child = Command::new("nft")
+        .args(["-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("running nft");
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), script.as_bytes())
+        .expect("writing to nft");
+    let status = child.wait().expect("waiting for nft");
+    assert!(status.success(), "nft -f failed on:\n{script}");
 }
 
 /// A link whose addresses the worker reads as each build starts. Removed when

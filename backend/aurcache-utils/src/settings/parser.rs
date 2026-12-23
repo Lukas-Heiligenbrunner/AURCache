@@ -50,6 +50,12 @@ impl ParseSetting for SshKeyName {
     }
 }
 
+impl ParseSetting for aurcache_common::settings::LocalNetworkMode {
+    fn parse_setting(s: &str) -> Result<Self, String> {
+        s.parse()
+    }
+}
+
 impl ParseSetting for String {
     fn parse_setting(s: &str) -> Result<Self, String> {
         Ok(s.to_string())

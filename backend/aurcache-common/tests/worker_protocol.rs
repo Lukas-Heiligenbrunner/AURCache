@@ -33,8 +33,8 @@ use aurcache_common::api::builds::{DiskUsage, KeptBuild};
 use aurcache_common::api::worker::ApprovalStatus;
 use aurcache_common::worker::{
     BuildOutcome, ClaimRequest, CompleteReport, Heartbeat, HeartbeatResponse, JobDescriptor,
-    JobVcsSource, MirrorlistOffer, MirrorlistPreference, PROTOCOLS, ProtocolRange, RegisterRequest,
-    RegisterStatus, WorkerLogReport,
+    JobVcsSource, LocalNetwork, MirrorlistOffer, MirrorlistPreference, PROTOCOLS, ProtocolRange,
+    RegisterRequest, RegisterStatus, WorkerLogReport,
 };
 use aurcache_common::worker_config::{
     Applies, ConfigSnapshot, EffectiveConfig, EffectiveSetting, EffectiveSource, SettingDecl,
@@ -188,6 +188,17 @@ fn job_descriptor(mirrorlist: MirrorlistOffer) -> JobDescriptor {
         expected_version: "2.12.1-2".to_string(),
         // Likewise: absent is what a server that names no key sends.
         ssh_key: None,
+        // Likewise: absent is what a server without the setting sends.
+        local_network: None,
+    }
+}
+
+/// A job saying whether the build may reach the local network.
+fn job_with_local_network(local_network: LocalNetwork) -> JobDescriptor {
+    JobDescriptor {
+        timeout_secs: Some(3600),
+        local_network: Some(local_network),
+        ..job_descriptor(MirrorlistOffer::Keep)
     }
 }
 
@@ -253,6 +264,14 @@ fn protocol_1_messages_still_decode() {
         ],
     );
     check("1", "job_descriptor_ssh_key", &[job_with_ssh_key("gitlab")]);
+    check(
+        "1",
+        "job_descriptor_local_network",
+        &[
+            job_with_local_network(LocalNetwork::Reachable),
+            job_with_local_network(LocalNetwork::Refused),
+        ],
+    );
     check(
         "1",
         "heartbeat",
@@ -349,6 +368,24 @@ fn a_job_without_an_ssh_key_field_reads_as_absent() {
     assert_eq!(names, vec![Some("gitlab".to_string())]);
 }
 
+/// A job from a server without the setting says nothing about the local
+/// network; one from a server with it says which.
+#[test]
+fn a_job_without_a_local_network_field_reads_as_absent() {
+    let text = std::fs::read_to_string(fixtures("1").join("job_descriptor.json")).unwrap();
+    let jobs: Vec<JobDescriptor> = serde_json::from_str(&text).unwrap();
+    assert!(jobs.iter().all(|job| job.local_network.is_none()));
+
+    let text =
+        std::fs::read_to_string(fixtures("1").join("job_descriptor_local_network.json")).unwrap();
+    let jobs: Vec<JobDescriptor> = serde_json::from_str(&text).unwrap();
+    let said: Vec<_> = jobs.into_iter().map(|job| job.local_network).collect();
+    assert_eq!(
+        said,
+        vec![Some(LocalNetwork::Reachable), Some(LocalNetwork::Refused)]
+    );
+}
+
 /// The fixtures cover every protocol this crate speaks.
 #[test]
 fn every_spoken_protocol_has_fixtures() {
@@ -391,6 +428,10 @@ fn unknown_values_read_as_their_fallback() {
         decode::<ValueKind>(serde_json::json!({"type": unknown})),
         ValueKind::Unknown
     ));
+    assert_eq!(
+        decode::<LocalNetwork>(Value::from(unknown)),
+        LocalNetwork::Refused
+    );
     let report: WorkerLogReport = decode(serde_json::json!({
         "severity": unknown,
         "build_id": null,

@@ -22,6 +22,9 @@ ssh-key = { version = "0.6.7", features = ["ed25519", "getrandom"] }
 # Matching the hashed host names that `ssh-keyscan -H` writes.
 hmac = "0.13.0"
 sha1 = "0.11.0"
+# The host of a package's git repository, for whether its builds may reach
+# the local network.
+url = "2"
 
 anyhow = {workspace = true}
 jiff = {workspace = true}

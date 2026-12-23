@@ -43,6 +43,7 @@ impl<T> Copy for Key<T> {}
 /// Every setting, typed. The one place a setting's type is stated.
 pub mod key {
     use super::{ByteSize, Key, Seconds, Setting, SshKeyName};
+    use aurcache_common::settings::LocalNetworkMode;
 
     pub const VERSION_CHECK_INTERVAL: Key<Seconds> = Key::of(Setting::VersionCheckInterval);
     /// A crontab schedule; empty is off.
@@ -58,6 +59,9 @@ pub mod key {
     /// The name of a worker-held SSH key. A value that is no name reads as
     /// the default, `default`, with a warning.
     pub const BUILD_SSH_KEY: Key<SshKeyName> = Key::of(Setting::BuildSshKey);
+    /// Whether a package's builds may reach the local network; `auto`
+    /// follows where its source is ([`crate::source_host`]).
+    pub const BUILD_LOCAL_NETWORK: Key<LocalNetworkMode> = Key::of(Setting::BuildLocalNetwork);
 }
 
 /// One setting's value for `pkg_id` (`None` for the whole server), and where it
@@ -153,9 +157,18 @@ impl Stored {
     }
 }
 
-/// `key`'s value for the package `stored` was read for, from what is stored:
-/// `Package -> Env -> Global -> Default`.
+/// `key`'s value for the package `stored` was read for, from what is stored
+/// and the environment: `Package -> Env -> Global -> Default`.
 fn resolve<T: ParseSetting>(stored: &Stored, key: Key<T>) -> SettingsEntry<T> {
+    resolve_with_env(stored, key, env_value(key.setting))
+}
+
+/// [`resolve`], with `env` as the environment's value for `key`.
+fn resolve_with_env<T: ParseSetting>(
+    stored: &Stored,
+    key: Key<T>,
+    env: Option<String>,
+) -> SettingsEntry<T> {
     let setting = key.setting.meta();
 
     let parse_or_default = |val: &str, context: &str| -> T {
@@ -183,7 +196,7 @@ fn resolve<T: ParseSetting>(stored: &Stored, key: Key<T>) -> SettingsEntry<T> {
 
     // 2. The environment: the deployment's override of the server-wide value.
     if let Some(env_name) = setting.env_name
-        && let Some(env_value) = env_value(key.setting)
+        && let Some(env_value) = env
     {
         return SettingsEntry {
             value: parse_or_default(&env_value, &format!("ENV {env_name}")),
@@ -260,6 +273,7 @@ pub async fn all(
                 source: entry.source,
             }
         },
+        build_local_network: resolve(&stored, key::BUILD_LOCAL_NETWORK),
     })
 }
 
@@ -557,6 +571,60 @@ mod tests {
         let all = super::all(&db, Some(1)).await.unwrap().build_ssh_key;
         assert_eq!(all.value, "gitlab");
         assert_eq!(all.source, SettingSource::Global);
+    }
+
+    /// `auto` unless set; then a package's own value, the environment, the
+    /// server's value, in that order. The environment's value is given, not
+    /// set: another test resolves this setting at the same time.
+    #[tokio::test]
+    async fn the_local_network_setting_resolves_package_env_global_default() {
+        use aurcache_common::settings::{LocalNetworkMode, SettingsEntry};
+        let db = db().await;
+        let entry = |value, source| SettingsEntry { value, source };
+        let read = |pkg_id, env: Option<&str>| {
+            let db = db.clone();
+            let env = env.map(str::to_string);
+            async move {
+                let stored = super::Stored::one(&db, Setting::BuildLocalNetwork, pkg_id)
+                    .await
+                    .unwrap();
+                super::resolve_with_env(&stored, key::BUILD_LOCAL_NETWORK, env)
+            }
+        };
+        assert_eq!(
+            read(Some(1), None).await,
+            entry(LocalNetworkMode::Auto, SettingSource::Default)
+        );
+
+        let set = |pkg_id, value: &str| Change {
+            setting: Setting::BuildLocalNetwork,
+            pkg_id,
+            value: Some(value.to_string()),
+        };
+        write(&db, [set(None, "off"), set(Some(2), "on")])
+            .await
+            .unwrap();
+        assert_eq!(
+            read(Some(1), None).await,
+            entry(LocalNetworkMode::Off, SettingSource::Global)
+        );
+        assert_eq!(
+            read(Some(1), Some("on")).await,
+            entry(LocalNetworkMode::On, SettingSource::Env)
+        );
+        assert_eq!(
+            read(Some(2), Some("off")).await,
+            entry(LocalNetworkMode::On, SettingSource::Package)
+        );
+        write(&db, [set(Some(2), "off")]).await.unwrap();
+        assert_eq!(
+            read(Some(2), Some("on")).await,
+            entry(LocalNetworkMode::Off, SettingSource::Package)
+        );
+        assert_eq!(
+            super::all(&db, Some(1)).await.unwrap().build_local_network,
+            entry(LocalNetworkMode::Off, SettingSource::Global)
+        );
     }
 
     /// A value that is no key name -- in the environment, or stored before

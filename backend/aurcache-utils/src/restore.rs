@@ -1048,6 +1048,9 @@ fn apply_config(active: &mut packages::ActiveModel, package: &DumpPackage, patch
     active.build_flags = Set(build_flags(package));
     active.directly_requested = Set(package.directly_requested);
     active.source_data = Set(package.source_data.clone());
+    // Decided for the source that the row had: the next version check
+    // decides for this one.
+    active.source_host = Set(None);
     active.patch = Set(patch);
 }
 
