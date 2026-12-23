@@ -75,6 +75,7 @@ async fn an_oversized_pool_is_made_again_once_its_builds_finish() {
     let root = mountpoint.join("root");
     sudo(&["btrfs", "subvolume", "create", root.to_str().unwrap()]);
     sudo(&["mkdir", root.join("usr").to_str().unwrap()]);
+    sudo(&["touch", root.join(".arch-chroot").to_str().unwrap()]);
 
     // A build is running, and the cache holds more than a smaller pool could.
     let lease = chroots.acquire(7, Some(512 * MIB)).await.unwrap();

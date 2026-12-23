@@ -358,62 +358,75 @@ impl Chroots {
         let root = pool.root();
         // One decision for "is it due" and "refresh it", or two builds
         // starting together both find it due.
-        let Some(mut last) = self.refresh_gate(devtools::base_exists(&root)).await else {
+        let Some(mut last) = self.refresh_gate(pool.has_base()).await else {
             return Ok(root);
         };
-        if devtools::base_exists(&root)
-            && !refresh_due(last.map(|at| at.elapsed()), self.interval())
-        {
+        if pool.has_base() && !refresh_due(last.map(|at| at.elapsed()), self.interval()) {
             tracing::debug!("base chroot is current; not refreshing");
             return Ok(root);
         }
         // Across processes: `build-once` can share a pool with a running
-        // worker. Busy means another process is refreshing now, and the
-        // refresh is skipped the same way as above.
-        let Some(_flock) = pool.try_refresh_lock() else {
-            tracing::debug!("another process is refreshing the base chroot; using it as it is");
-            return Ok(root);
-        };
-        // Whatever a previous refresh left: an unfinished candidate, or the
-        // previous base past the exchange. `root` is whole whatever recovery
-        // finds, so a recovery that fails is a failed refresh, not a failed
-        // build: with a base, it is used as it is until the interval comes
-        // round again; without one, it is made regardless, since what could
-        // not be cleared is only ever `root.next`.
-        if let Err(e) = pool.recover_refresh().await {
-            let e = e.context("recovering an interrupted base refresh");
-            if devtools::base_exists(&root) {
-                warn_refresh(report_to, &e).await;
-                *last = Some(Instant::now());
+        // worker. Busy means another process is refreshing now. With a base,
+        // the refresh is skipped the same way as above. Without one, this
+        // waits for the other process to make it. The holder is that process
+        // or this one's sweep, and neither waits on `last_refresh` or on the
+        // pool lock, so the wait ends.
+        let _flock = match pool.try_refresh_lock() {
+            Some(flock) => flock,
+            None if pool.has_base() => {
+                tracing::debug!("another process is refreshing the base chroot; using it as it is");
                 return Ok(root);
             }
-            tracing::warn!("{e:#}");
+            None => {
+                tracing::info!("waiting for another process to make the base chroot");
+                let flock = pool.refresh_lock().await?;
+                // Made by the other process meanwhile.
+                if pool.has_base() {
+                    *last = Some(Instant::now());
+                    return Ok(root);
+                }
+                flock
+            }
+        };
+        // Whatever a previous refresh left: an unfinished candidate, or the
+        // previous base past the exchange. With a base, a recovery that fails
+        // is a failed refresh, not a failed build: the base is used as it is
+        // until the interval comes round again. Without one, the build fails
+        // with the recovery's error: what it could not delete is `root.next`,
+        // where `mkarchroot` would refuse to start.
+        if let Err(e) = pool.recover_refresh().await {
+            let e = e.context("recovering an interrupted base refresh");
+            if !pool.has_base() {
+                return Err(e);
+            }
+            warn_refresh(report_to, &e).await;
+            *last = Some(Instant::now());
+            return Ok(root);
         }
-        if !devtools::base_exists(&root) {
-            // First start, or an operator removed the base: made in place, as
-            // it always was, then counted against the total.
+        if !pool.has_base() {
+            // First start, or an operator removed the base. Made as
+            // `root.next` and moved in whole, so a build starting meanwhile
+            // finds no base and waits for this one, instead of snapshotting
+            // what `mkarchroot` is still writing.
             if root.exists() {
                 pool.discard_root().await?;
             }
-            if let Err(e) = devtools::create_base(&root, pacman_conf).await {
-                // Never left behind half made or uncounted: the next try
-                // would take it as a base, refresh it forever and never
-                // count it -- or, with no `usr` yet, `mkarchroot` would
-                // refuse the directory and every build would fail.
-                if let Err(cleanup) = pool.discard_root().await {
-                    tracing::error!(
-                        "could not remove the base chroot a failed creation left \
-                         ({cleanup:#}); remove {} by hand",
-                        root.display()
-                    );
-                }
+            let next = pool.next_root();
+            let made = async {
+                devtools::create_base(&next, pacman_conf).await?;
+                // `mkarchroot` made the base a subvolume of its own; until it
+                // is counted under the pool's total, the base's size is not.
+                pool.charge_to_total(&next)
+                    .await
+                    .context("counting the new base chroot against the pool's total")?;
+                pool.install_next()
+            };
+            if let Err(e) = made.await {
+                // `mkarchroot` refuses to start over on top of what it left.
+                // What this cannot remove, the next refresh's recovery does.
+                pool.discard_next().await;
                 return Err(e);
             }
-            // `mkarchroot` made the base a subvolume of its own; until it is
-            // counted under the pool's total, the base's size is not.
-            pool.charge_to_total(&root)
-                .await
-                .context("counting the new base chroot against the pool's total")?;
             *last = Some(Instant::now());
             return Ok(root);
         }
@@ -488,7 +501,7 @@ impl Chroots {
     /// to lease meanwhile: a refresh in flight never holds up a build start,
     /// which snapshots the current base at once instead (`None`). The one
     /// exception is a pool with no base yet, which waits -- there is nothing
-    /// to snapshot until `mkarchroot` is done.
+    /// to snapshot until the new base is moved in.
     async fn refresh_gate(
         &self,
         base_exists: bool,

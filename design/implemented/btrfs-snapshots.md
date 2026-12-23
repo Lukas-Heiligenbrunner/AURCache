@@ -160,13 +160,15 @@ excluding is two refreshes at once:
   it is held, a refresh is already running, and the job leases the current
   `root` at once instead of queueing behind a 13-second upgrade. The one
   exception is a pool with no base yet: that start waits (`lock().await`),
-  because there is nothing to snapshot until `mkarchroot` is done.
+  because there is nothing to snapshot until the new base is moved in.
 - **Across processes:** `build-once` can share a pool with a running worker
   (`ONE_SHOT_BUILD_ID`). The refresh also takes a `flock` on
   `<pool>/refresh.lock`, a worker-owned file, without waiting. If it is busy,
-  the refresh is skipped as above. The kernel drops the lock when its holder
-  dies, so a lock left by a crash never exists. That is also what lets step 1
-  treat any `root.next` it finds as dead.
+  the refresh is skipped as above. With no base, the start waits for the
+  `flock` instead. It then makes the base only if the other process did not
+  make it. The kernel drops the lock when its holder dies, so a lock left by a
+  crash never exists. That is also what lets step 1 treat any `root.next` it
+  finds as dead.
 
 What goes, all in `aurcache-worker` (the docker worker has no chroot and none
 of these):
@@ -180,12 +182,14 @@ of these):
 | `BASE_CHROOT_LOCK` | `chroot.rs` | serializing creation and refresh within a process: now the `last_refresh` mutex |
 | the "caller must hold `root.lock`" contract | `ensure_base_chroot`'s doc | |
 
-devtools itself only takes `root.lock` in `mkarchroot` (first creation, which
-runs under the refresh exclusion) and in `makechrootpkg`'s `sync_chroot`, which
-never runs here: it only runs when the copy is missing or with `-c`, and the
-worker always makes the copy itself and never passes `-c` (checked in devtools
-1.5.1). `arch-nspawn` takes no lock. The `root.lock` file `mkarchroot` left is
-deleted by the startup sweep.
+devtools itself only takes `root.lock` in `makechrootpkg`'s `sync_chroot`,
+which never runs here: it only runs when the copy is missing or with `-c`, and
+the worker always makes the copy itself and never passes `-c` (checked in
+devtools 1.5.1). `mkarchroot` takes the lock beside the chroot that it makes,
+and a new base is made as `root.next`, so that lock is `root.next.lock`. That
+creation runs under the refresh exclusion. `arch-nspawn` takes no lock. The
+startup sweep deletes the `root.lock` and `root.next.lock` files that devtools
+left.
 
 ### Crash states
 
@@ -199,22 +203,23 @@ both while holding `refresh.lock`. It reads the two subvolumes' UUIDs
 | `root.next`, and `root`'s Parent UUID is `root.next`'s UUID | the refresh died between the exchange and the retire step: `root.next` is the previous base | delete any `root.prev`, rename `root.next` to `root.prev` |
 | `root.next`, neither relation holds, or a UUID cannot be read | cannot tell | delete `root.next` (the cost is losing the rollback point) |
 | `root.prev` | the rollback point | keep |
-| no `root` | first start, or an operator removed it | `mkarchroot`, as today; any `root.next` is deleted first |
+| no `root` | first start, or an operator removed it | any `root.next` is deleted first, then `mkarchroot` makes the base as `root.next`, which is renamed to `root` once it is whole |
 
 After an exchange, `root`'s Parent UUID is `root.next`'s UUID (measured), so the
-two middle cases cannot be confused. A recovery that fails anyway (a delete or
-a rename refused) is a failed refresh, never a failed build: with a base, it is
-warned about and the base is used as it is until the interval comes round;
-without one, `mkarchroot` makes it regardless, since what could not be cleared
-is only ever `root.next`. The invariant the whole sequence keeps is
-that `root` is always a complete, checked base.
+two middle cases cannot be confused. With a base, a recovery that fails anyway
+(a delete or a rename refused) is a failed refresh, never a failed build: it is
+warned about, and the base is used as it is until the interval comes round.
+Without a base, the build fails with the recovery's error. What the recovery
+could not delete is `root.next`, and `mkarchroot` refuses to start there. The
+invariant the whole sequence keeps is that `root` is always a complete, checked
+base.
 
 ### Accounting
 
-- `root.next` goes under `2/0` as soon as it is made (step 2), as `mkarchroot`'s
-  base does today (`charge_to_total`). What the upgrade writes is charged to it.
-  After the exchange nothing needs reassigning: groups follow subvolume ids, not
-  names.
+- `root.next` goes under `2/0` as soon as it is made (step 2), and what the
+  upgrade writes is charged to it. A base that `mkarchroot` makes goes under
+  `2/0` before it is moved in (`charge_to_total`). After the exchange nothing
+  needs reassigning: groups follow subvolume ids, not names.
 - `root.prev` keeps its group under `2/0`. When it is deleted, its group becomes
   a space holder for every extent something still references: builds'
   snapshots of it, and, for as long as they last, the files the newer bases
@@ -418,10 +423,11 @@ refuses dots, so it only has to learn `kept-`.
 |---|---|---|---|---|
 | `job-<id>`, `.data`, `.lock` | lease | a build that died with the worker | delete (recursive), group destroyed once empty | startup (all not running); lease (its own id) |
 | `kept-<id>`, `.data`, `.build` | a failed build | a kept failure | delete when past `WORKER_KEEP_FAILED`, or all if unset | startup; every lease |
-| `root.next` | refresh | an unfinished base, or the previous base after the exchange | the UUID rule in section 1 | startup; every refresh (under `refresh.lock`) |
+| `root.next` | a refresh, or a creation | an unfinished base, or the previous base after the exchange; without `root`, a creation that died | the UUID rule in section 1; without `root`, delete | startup; every refresh (under `refresh.lock`) |
 | `root.prev` | refresh | the rollback point | kept; replaced by the next refresh; reclaimed for room | |
 | `refresh.lock` | refresh | nothing: a `flock` dies with its holder | left | |
 | `root.lock` | `mkarchroot` | unused since the swap | delete | startup |
+| `root.next.lock` | `mkarchroot`, for a creation | nothing takes it again | delete | startup |
 | `cache/builddir/<arch>/.pre.<pkgbase>` | rollback (deferred) | a build that died | discard the tree and it | startup; lease on that arch |
 
 ## Test plan

@@ -35,9 +35,15 @@ pub const ROOT_NEXT: &str = "root.next";
 /// The previous base, kept as the rollback point until the next refresh
 /// replaces it.
 pub const ROOT_PREV: &str = "root.prev";
+/// What `mkarchroot` writes in a chroot once `pacstrap` has installed every
+/// package. A base without it is what a creation that died left.
+const BASE_MARKER: &str = ".arch-chroot";
 /// devtools' lock beside the base, unused since the refresh stopped upgrading
 /// it in place; deleted by the sweep.
 const ROOT_LOCK: &str = "root.lock";
+/// The lock `mkarchroot` leaves beside a base that it makes as `root.next`;
+/// deleted by the sweep.
+const NEXT_LOCK: &str = "root.next.lock";
 /// The file the refresh's cross-process exclusion is a `flock` on. A plain
 /// file at the pool's top, worker-owned; the kernel drops the lock when its
 /// holder dies, so a crash never leaves one behind.
@@ -281,6 +287,12 @@ impl Pool {
         self.mountpoint.join(ROOT_PREV)
     }
 
+    /// Whether there is a whole base chroot to snapshot.
+    #[must_use]
+    pub fn has_base(&self) -> bool {
+        is_base(&self.root())
+    }
+
     /// The refresh's cross-process exclusion, taken without waiting: `None`
     /// when another process is refreshing now. Held until the returned file is
     /// dropped; the kernel drops it for a dead holder, so a crash never leaves
@@ -288,15 +300,20 @@ impl Pool {
     /// dead.
     #[must_use]
     pub fn try_refresh_lock(&self) -> Option<std::fs::File> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.mountpoint.join(REFRESH_LOCK))
-            .ok()?;
+        let file = open_lock(&self.mountpoint.join(REFRESH_LOCK)).ok()?;
         file.try_lock().ok()?;
         Some(file)
+    }
+
+    /// The refresh's cross-process exclusion, waiting for another process to
+    /// let it go. Held until the returned file is dropped.
+    pub async fn refresh_lock(&self) -> Result<std::fs::File> {
+        let path = self.mountpoint.join(REFRESH_LOCK);
+        let file = open_lock(&path).with_context(|| format!("opening {}", path.display()))?;
+        tokio::task::spawn_blocking(move || file.lock().map(|()| file))
+            .await
+            .context("waiting for the refresh lock")?
+            .with_context(|| format!("locking {}", path.display()))
     }
 
     /// Everything stored in the pool, against `WORKER_DISK_MAX`.
@@ -606,9 +623,8 @@ impl Pool {
         self.assign(QgroupId::subvolume(id), TOTAL).await
     }
 
-    /// Delete the base chroot, whatever state it is in: what a failed
-    /// `mkarchroot` leaves is neither usable nor counted against the total,
-    /// and `mkarchroot` refuses to start over on top of it.
+    /// Delete the base chroot, whatever state it is in: what a creation that
+    /// died in place leaves is neither usable nor counted against the total.
     pub async fn discard_root(&self) -> Result<()> {
         self.delete_tree(&self.root()).await
     }
@@ -626,8 +642,8 @@ impl Pool {
             return Ok(());
         }
         if !root.exists() {
-            // No base it could have come from: whatever this is, it is not
-            // one. The caller makes the base from nothing, as on a first start.
+            // No base it could have come from: what a creation that died
+            // left, if anything. The caller makes the base from nothing.
             self.delete_tree(&next).await?;
             return Ok(());
         }
@@ -703,28 +719,21 @@ impl Pool {
     /// rights over the subvolumes themselves, and the pool's top belongs to
     /// the worker.
     pub fn exchange_root(&self) -> Result<()> {
-        use std::os::unix::ffi::OsStrExt;
         let root = self.root();
         let next = self.next_root();
-        let root_c = std::ffi::CString::new(root.as_os_str().as_bytes())?;
-        let next_c = std::ffi::CString::new(next.as_os_str().as_bytes())?;
-        // SAFETY: two valid NUL-terminated paths; `renameat2` has no other
-        // preconditions.
-        let rc = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                root_c.as_ptr(),
-                libc::AT_FDCWD,
-                next_c.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error())
-                .with_context(|| format!("exchanging {} and {}", root.display(), next.display()))
-        }
+        rename_at2(&root, &next, libc::RENAME_EXCHANGE)
+            .with_context(|| format!("exchanging {} and {}", root.display(), next.display()))
+    }
+
+    /// Move a base made from nothing at `root.next` into `root`'s place, where
+    /// there is no base. Until this rename there is no `root` to snapshot, so
+    /// a build never sees a base that is still being made. Refused, rather
+    /// than replacing it, when there is a `root` already.
+    pub fn install_next(&self) -> Result<()> {
+        let root = self.root();
+        let next = self.next_root();
+        rename_at2(&next, &root, libc::RENAME_NOREPLACE)
+            .with_context(|| format!("moving the new base chroot to {}", root.display()))
     }
 
     /// Retire the exchanged-out base as the rollback point. Whatever
@@ -769,7 +778,7 @@ impl Pool {
     /// what the build writes counts.
     pub async fn lease(&self, build_id: i32, limit: Option<u64>) -> Result<BuildVolumes> {
         let root = self.root();
-        if !root.join("usr").exists() {
+        if !is_base(&root) {
             bail!("the pool has no base chroot yet at {}", root.display());
         }
         let mut volumes = BuildVolumes {
@@ -979,7 +988,7 @@ impl Pool {
 
     /// Remove every build's volumes except those in `keep`, every kept failure
     /// past `keep_failed` (or every one when keeping is off), devtools'
-    /// leftover `root.lock`, and the groups they leave behind. Also finishes
+    /// leftover locks, and the groups they leave behind. Also finishes
     /// an interrupted refresh, when none is running now. Returns how many
     /// builds and kept failures were cleared.
     ///
@@ -1005,11 +1014,13 @@ impl Pool {
             self.remove_build_parts(id).await;
         }
         cleared += self.expire_kept(keep_failed).await;
-        // devtools' lock beside the base: unused since the refresh stopped
-        // upgrading it in place.
-        let root_lock = self.mountpoint.join(ROOT_LOCK);
-        if root_lock.exists() {
-            let _ = privileged(&["rm".as_ref(), "-f".as_ref(), root_lock.as_os_str()]).await;
+        // The locks devtools left beside the base and beside a new one:
+        // nothing takes them once `mkarchroot` is done.
+        for name in [ROOT_LOCK, NEXT_LOCK] {
+            let lock = self.mountpoint.join(name);
+            if lock.exists() {
+                let _ = privileged(&["rm".as_ref(), "-f".as_ref(), lock.as_os_str()]).await;
+            }
         }
         // An interrupted refresh, when none is running now: a refresh in
         // flight recovers for itself at its own start.
@@ -1420,12 +1431,50 @@ fn kept_data_name(build_id: i32) -> String {
     format!("{KEPT_PREFIX}{build_id}.data")
 }
 
+/// A lock file, made if missing, to `flock`.
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+/// Whether `dir` is a whole chroot: `mkarchroot` has installed its packages.
+fn is_base(dir: &Path) -> bool {
+    dir.join(BASE_MARKER).exists()
+}
+
+/// `renameat2` with `flags`, both paths from the current directory.
+fn rename_at2(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from_c = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: two valid NUL-terminated paths; `renameat2` has no other
+    // preconditions.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from_c.as_ptr(),
+            libc::AT_FDCWD,
+            to_c.as_ptr(),
+            flags,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn kept_build_name(build_id: i32) -> String {
     format!("{KEPT_PREFIX}{build_id}.build")
 }
 
 /// One of the pool's top-level names: every build's volumes, every kept
-/// failure, the base in its three generations, and the two lock files. What
+/// failure, the base in its three generations, and the lock files. What
 /// the sweep, the group tidy and the subvolume guard all read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
@@ -1460,7 +1509,7 @@ fn entry_of(name: &str) -> Option<Entry> {
         ROOT_NEXT => Some(Entry::Base(BaseKind::Next)),
         ROOT_PREV => Some(Entry::Base(BaseKind::Prev)),
         REFRESH_LOCK => Some(Entry::RefreshLock),
-        ROOT_LOCK => Some(Entry::DevtoolsLock),
+        ROOT_LOCK | NEXT_LOCK => Some(Entry::DevtoolsLock),
         _ => {
             let (kept, rest) = name
                 .strip_prefix("job-")
@@ -1958,6 +2007,19 @@ async fn enable_direct_io(device: &Path) {
 mod tests {
     use super::*;
 
+    /// What a creation that died leaves: `usr`, which `mkarchroot` makes
+    /// early, without the marker that it writes once `pacstrap` is done.
+    #[test]
+    fn a_base_without_its_marker_is_not_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir_all(root.join("usr")).unwrap();
+        assert!(!is_base(&root));
+
+        std::fs::write(root.join(BASE_MARKER), "1\n").unwrap();
+        assert!(is_base(&root));
+    }
+
     /// Inside a container, `losetup --find` marks a device whose node is
     /// missing -- the one case the name has to survive.
     #[test]
@@ -2063,6 +2125,7 @@ mod tests {
         assert_eq!(entry_of("root.prev"), Some(Entry::Base(Prev)));
         assert_eq!(entry_of("refresh.lock"), Some(Entry::RefreshLock));
         assert_eq!(entry_of("root.lock"), Some(Entry::DevtoolsLock));
+        assert_eq!(entry_of("root.next.lock"), Some(Entry::DevtoolsLock));
         assert_eq!(entry_of("cache"), None);
         assert_eq!(entry_of("job-x"), None);
         assert_eq!(entry_of("job-0"), None);
