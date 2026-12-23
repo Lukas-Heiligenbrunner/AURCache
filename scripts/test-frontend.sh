@@ -178,6 +178,7 @@ ROUTES=(
     "/|s=enqueued|the stuck queue links to both queued states"
     "/builds|Duration|builds list"
     "/settings|Max artifact size|the artifact size limit is a setting"
+    "/settings|Local network|the local network access is a setting"
     # The server runs with signing on: the section names the key and the
     # commands that trust it, whether or not its backfill has finished.
     "/settings|Repository signing|the Settings page has a repository signing section"
@@ -245,6 +246,9 @@ ROUTES=(
     "/package/yay|too old|a dependency built to an unsatisfying version"
     "/package/my-tool-git|github.com/example/my-tool|a git package links to its repository"
     "/package/my-tool-git|A tool built straight from git|a git package has metadata from its checkout"
+    # What `build_local_network` at `auto` decided, beside the setting.
+    "/package/my-tool-git|local repository: no|auto says what it decided for a git package"
+    "/package/my-tool-git|inherit (global: auto)|a package's own value can be removed by picking the global one"
     # Per-package config files. Both states are checked: `hello` inherits
     # everything, `neofetch` holds its own.
     "/package/hello/config-files|Config files|per-package config files (depth 3)"

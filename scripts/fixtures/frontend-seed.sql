@@ -101,7 +101,8 @@ UPDATE packages SET
   source_project_url     = 'https://example.com/my-tool',
   source_licenses        = 'MIT',
   source_first_submitted = 1600000000,
-  source_last_modified   = 1756000000
+  source_last_modified   = 1756000000,
+  source_host            = 'remote'
 WHERE name = 'my-tool-git';
 
 -- The builds above take their status from the package row, which is right for

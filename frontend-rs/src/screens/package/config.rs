@@ -7,8 +7,12 @@ use crate::platforms::PlatformChecklist;
 use crate::routes::Route;
 use crate::screens::package_scope::use_scoped_package;
 use crate::widgets::Modal;
-use aurcache_client::{ExtendedPackage, PackagePatch, Setting, SettingSource, SettingsEntry};
+use aurcache_client::{
+    ExtendedPackage, PackagePatch, PackageSource, Setting, SettingSource, SettingsEntry,
+};
 use aurcache_common::build_flags::{OFFERED, Offered};
+use aurcache_common::settings::LocalNetworkMode;
+use aurcache_common::source::SourceHost;
 use dioxus::prelude::*;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -22,6 +26,21 @@ pub(super) fn BuildConfigCard(pkg: ExtendedPackage, on_changed: EventHandler<()>
             .await
             .map_err(|error| error.to_string())
     }));
+    // What a package's value would inherit, which the package's own settings
+    // do not say once it has one.
+    let global = use_resource(|| async {
+        client()?
+            .settings(None)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    let inherited = |which: PackageValue| {
+        global
+            .read()
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .map(|settings| which.shown(settings).value)
+    };
     let saved_for = pkg.name.clone();
     rsx! {
         div { class: "card bg-base-100 shadow-xl",
@@ -79,6 +98,14 @@ pub(super) fn BuildConfigCard(pkg: ExtendedPackage, on_changed: EventHandler<()>
                     pkgbase: pkg.name.clone(),
                     entry,
                     which: PackageValue::SshKey,
+                }
+                PackageValueField {
+                    key: "local-network-{pkg.name}",
+                    pkgbase: pkg.name.clone(),
+                    entry,
+                    which: PackageValue::LocalNetwork,
+                    inherited: inherited(PackageValue::LocalNetwork),
+                    auto_note: auto_local_network(&pkg.package_source, pkg.source_host),
                 }
                 // Editing the sources is what creates or clears the package's
                 // patch, so the button says whether there is one rather than a
@@ -214,19 +241,28 @@ fn PersistBuildDirField(
 }
 
 /// A server setting this package may set for itself: the largest file its
-/// builds may upload, how long one may run, or the SSH key its builds may use.
+/// builds may upload, how long one may run, the SSH key its builds may use,
+/// or whether they may reach the local network.
 ///
 /// Each resolves per package (see `Setting::MaxArtifactSize`), so one outsized
 /// or slow package can be allowed more without raising the limit for all, and
 /// one package can be given a key no other build gets. Shown as it is written
 /// (`20G`, `3h`, `default`), with where the value comes from; typing a new one
-/// offers Save, and a package override offers Reset. For the SSH key, a saved
-/// empty value is no value: the package uses the global key again.
+/// offers Save, picking one of a fixed set saves it, and a package override
+/// offers Reset, which inherits the global value again. For the SSH key, a
+/// saved empty value is no value: the package uses the global key again.
 #[component]
 fn PackageValueField(
     pkgbase: String,
     mut entry: Resource<Result<aurcache_client::ApplicationSettings, String>>,
     which: PackageValue,
+    /// The value that the package inherits without its own, when known.
+    #[props(default)]
+    inherited: Option<String>,
+    /// What the value `auto` decided for this package, shown while it is
+    /// `auto`.
+    #[props(default)]
+    auto_note: Option<&'static str>,
 ) -> Element {
     let setting = which.setting();
     use crate::setting_editor::{
@@ -239,10 +275,28 @@ fn PackageValueField(
         .read()
         .as_ref()
         .and_then(|result| result.as_ref().ok())
-        .map(|settings| which.shown(settings).value);
-    let mut draft = use_editor_draft(loaded);
+        .map(|settings| which.shown(settings));
+    // The option that a pick shows until the stored value catches up with it,
+    // or until its save fails and the stored one shows again.
+    let mut picked = use_signal(|| None::<String>);
+    let stored_choice = loaded
+        .as_ref()
+        .map(|entry| chosen(entry.source, &entry.value).to_owned());
+    use_effect(use_reactive(&stored_choice, move |_| picked.set(None)));
+    let mut draft = use_editor_draft(loaded.map(|entry| entry.value));
     let scope = SettingScope::Package(pkgbase);
     let save_scope = scope.clone();
+    let pick_scope = scope.clone();
+    let pick = move |value: String| {
+        let scope = pick_scope.clone();
+        picked.set(Some(value.clone()));
+        spawn(async move {
+            match controller.apply(&scope, choice_edit(setting, value)).await {
+                MutationOutcome::Applied => entry.restart(),
+                MutationOutcome::Failed | MutationOutcome::Busy => picked.set(None),
+            }
+        });
+    };
     let save = move |_| {
         let scope = save_scope.clone();
         async move {
@@ -284,15 +338,27 @@ fn PackageValueField(
                         // value outranks it (Package -> Env -> Global -> Default),
                         // so an override here still applies.
                         let changed = draft().text().trim() != current;
+                        let choices = which.choices();
+                        let shown = picked().unwrap_or_else(|| chosen(source, &current).to_owned());
                         rsx! {
                             div { class: "flex items-center gap-2 flex-wrap",
-                                input {
-                                    r#type: "text",
-                                    class: "input input-bordered input-xs w-24 font-mono",
-                                    placeholder: which.placeholder(),
-                                    disabled: busy(),
-                                    value: draft().text(),
-                                    oninput: move |e| draft.with_mut(|draft| draft.edit(e.value())),
+                                if let Some(choices) = &choices {
+                                    ChoiceSelect {
+                                        choices: choices.clone(),
+                                        inherited,
+                                        shown,
+                                        disabled: busy(),
+                                        onpick: pick,
+                                    }
+                                } else {
+                                    input {
+                                        r#type: "text",
+                                        class: "input input-bordered input-xs w-24 font-mono",
+                                        placeholder: which.placeholder(),
+                                        disabled: busy(),
+                                        value: draft().text(),
+                                        oninput: move |e| draft.with_mut(|draft| draft.edit(e.value())),
+                                    }
                                 }
                                 span {
                                     class: "badge badge-ghost badge-sm",
@@ -304,7 +370,12 @@ fn PackageValueField(
                                         SettingSource::Default => "default",
                                     }
                                 }
-                                if changed {
+                                if current == "auto"
+                                    && let Some(note) = auto_note
+                                {
+                                    span { class: "text-xs opacity-60", "{note}" }
+                                }
+                                if changed && choices.is_none() {
                                     button {
                                         class: "btn btn-primary btn-xs",
                                         disabled: busy(),
@@ -338,6 +409,8 @@ enum PackageValue {
     ArtifactSize,
     JobTimeout,
     SshKey,
+    /// `auto`, `on` or `off`.
+    LocalNetwork,
 }
 
 impl PackageValue {
@@ -346,6 +419,7 @@ impl PackageValue {
             Self::ArtifactSize => Setting::MaxArtifactSize,
             Self::JobTimeout => Setting::JobTimeout,
             Self::SshKey => Setting::BuildSshKey,
+            Self::LocalNetwork => Setting::BuildLocalNetwork,
         }
     }
 
@@ -354,6 +428,18 @@ impl PackageValue {
             Self::ArtifactSize => "Max artifact size",
             Self::JobTimeout => "Job timeout",
             Self::SshKey => "Build SSH key",
+            Self::LocalNetwork => "Local network",
+        }
+    }
+
+    /// The values to pick from, for a setting that takes one of a fixed set;
+    /// `None` for one that is typed.
+    fn choices(self) -> Option<Vec<&'static str>> {
+        match self {
+            Self::ArtifactSize | Self::JobTimeout | Self::SshKey => None,
+            Self::LocalNetwork => {
+                Some(LocalNetworkMode::ALL.map(LocalNetworkMode::as_str).to_vec())
+            }
         }
     }
 
@@ -362,6 +448,7 @@ impl PackageValue {
             Self::ArtifactSize => "20G",
             Self::JobTimeout => "1h",
             Self::SshKey => "default",
+            Self::LocalNetwork => "auto",
         }
     }
 
@@ -382,7 +469,78 @@ impl PackageValue {
                 value: settings.build_ssh_key.value.clone(),
                 source: settings.build_ssh_key.source,
             },
+            Self::LocalNetwork => SettingsEntry {
+                value: settings.build_local_network.value.as_str().to_string(),
+                source: settings.build_local_network.source,
+            },
         }
+    }
+}
+
+/// The value of the option that inherits: picking it removes the package's
+/// own value. No choice is empty.
+const INHERIT: &str = "";
+
+/// The option that a package's stored value selects: its own value, or
+/// [`INHERIT`] when it has none.
+fn chosen(source: SettingSource, value: &str) -> &str {
+    if source == SettingSource::Package {
+        value
+    } else {
+        INHERIT
+    }
+}
+
+/// What picking the option `value` changes.
+fn choice_edit(setting: Setting, value: String) -> crate::setting_editor::SettingEdit {
+    use crate::setting_editor::SettingEdit;
+    if value == INHERIT {
+        SettingEdit::reset(setting)
+    } else {
+        SettingEdit::set(setting, value)
+    }
+}
+
+/// A select over `choices`, after an option that inherits `inherited`.
+/// `shown` is the option that it selects.
+#[component]
+fn ChoiceSelect(
+    choices: Vec<&'static str>,
+    inherited: Option<String>,
+    shown: String,
+    disabled: bool,
+    onpick: EventHandler<String>,
+) -> Element {
+    let inherit = inherited.map_or_else(
+        || "inherit".to_owned(),
+        |value| format!("inherit (global: {value})"),
+    );
+    rsx! {
+        select {
+            class: "select select-bordered select-xs w-auto font-mono",
+            disabled,
+            onchange: move |e: FormEvent| onpick.call(e.value()),
+            option { value: INHERIT, selected: shown == INHERIT, "{inherit}" }
+            for choice in choices {
+                option {
+                    key: "{choice}",
+                    value: choice,
+                    selected: shown == choice,
+                    "{choice}"
+                }
+            }
+        }
+    }
+}
+
+/// What `build_local_network` at `auto` decided for a package from `source`,
+/// from the `host` that the server recorded. Unknown for a git package until
+/// a check resolves its host.
+fn auto_local_network(source: &PackageSource, host: Option<SourceHost>) -> &'static str {
+    match (source, host) {
+        (_, Some(SourceHost::Local)) => "local repository: yes",
+        (PackageSource::Git(_), None) => "local repository: unknown",
+        (_, Some(SourceHost::Remote) | None) => "local repository: no",
     }
 }
 
@@ -766,7 +924,13 @@ impl Draft {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildFlagsDialog, BuildFlagsField, Draft, OFFERED};
+    use super::{
+        BuildFlagsDialog, BuildFlagsField, ChoiceSelect, Draft, INHERIT, OFFERED,
+        auto_local_network, choice_edit, chosen,
+    };
+    use crate::setting_editor::SettingChange;
+    use aurcache_client::{AurPackage, GitSourceSpec, PackageSource, Setting, SettingSource};
+    use aurcache_common::source::SourceHost;
     use dioxus::prelude::*;
 
     fn flags(list: &[&str]) -> Vec<String> {
@@ -995,5 +1159,137 @@ mod tests {
         let html = render_field(&[]);
         assert!(html.contains("makepkg defaults"), "{html}");
         assert!(html.contains(">Edit</button>"), "{html}");
+    }
+
+    /// Only a package's own value selects a value: without one, the option
+    /// that inherits shows, so that picking the inherited value saves it.
+    #[test]
+    fn a_package_without_its_own_value_shows_inherit() {
+        assert_eq!(chosen(SettingSource::Package, "off"), "off");
+        for source in [
+            SettingSource::Global,
+            SettingSource::Env,
+            SettingSource::Default,
+        ] {
+            assert_eq!(chosen(source, "off"), INHERIT, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn picking_inherit_removes_the_value_and_any_other_sets_it() {
+        let setting = Setting::BuildLocalNetwork;
+        assert!(matches!(
+            choice_edit(setting, INHERIT.to_owned()).change,
+            SettingChange::Reset
+        ));
+        assert!(matches!(
+            choice_edit(setting, "off".to_owned()).change,
+            SettingChange::Set(value) if value == "off"
+        ));
+    }
+
+    #[component]
+    fn Choices(shown: String, inherited: Option<String>) -> Element {
+        rsx! {
+            ChoiceSelect {
+                choices: vec!["auto", "on", "off"],
+                inherited,
+                shown,
+                disabled: false,
+                onpick: move |_| {},
+            }
+        }
+    }
+
+    fn render_choices(shown: &str, inherited: Option<&str>) -> String {
+        let mut dom = VirtualDom::new_with_props(
+            Choices,
+            ChoicesProps {
+                shown: shown.to_owned(),
+                inherited: inherited.map(str::to_owned),
+            },
+        );
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    /// One option of a rendered select.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Choice {
+        label: String,
+        is_selected: bool,
+    }
+
+    fn choice(label: &str, is_selected: bool) -> Choice {
+        Choice {
+            label: label.to_owned(),
+            is_selected,
+        }
+    }
+
+    /// The options of `html`, in order.
+    fn options(html: &str) -> Vec<Choice> {
+        html.split("<option")
+            .skip(1)
+            .map(|option| {
+                let label = option
+                    .split_once('>')
+                    .and_then(|(_, rest)| rest.split_once("</option>"))
+                    .map_or_else(String::new, |(label, _)| label.to_owned());
+                let tag = option.split_once('>').map_or(option, |(tag, _)| tag);
+                Choice {
+                    label,
+                    is_selected: tag.contains("selected=true"),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_first_option_inherits_and_names_the_inherited_value() {
+        let html = render_choices(INHERIT, Some("off"));
+        assert_eq!(
+            options(&html),
+            [
+                choice("inherit (global: off)", true),
+                choice("auto", false),
+                choice("on", false),
+                choice("off", false),
+            ],
+            "{html}"
+        );
+        let html = render_choices("off", None);
+        assert_eq!(
+            options(&html),
+            [
+                choice("inherit", false),
+                choice("auto", false),
+                choice("on", false),
+                choice("off", true),
+            ],
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn auto_says_what_it_decided_and_when_it_does_not_know() {
+        let git = PackageSource::Git(GitSourceSpec {
+            url: "https://gitea.lan/me/hello.git".to_owned(),
+            r#ref: "main".to_owned(),
+            subfolder: String::new(),
+        });
+        let aur = PackageSource::Aur(AurPackage {
+            name: "hello".to_owned(),
+            aur_flagged_outdated: false,
+            aur_url: "https://aur.archlinux.org/packages/hello".to_owned(),
+        });
+        for (source, host, expected) in [
+            (&git, Some(SourceHost::Local), "local repository: yes"),
+            (&git, Some(SourceHost::Remote), "local repository: no"),
+            (&git, None, "local repository: unknown"),
+            (&aur, None, "local repository: no"),
+        ] {
+            assert_eq!(auto_local_network(source, host), expected, "{host:?}");
+        }
     }
 }
