@@ -10,11 +10,12 @@
 
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::Path;
-
-use anyhow::{Result, anyhow};
+use std::path::{Component, Path};
 use std::time::Duration;
 
+use anyhow::{Result, anyhow};
+
+use aurcache_common::shell::quote_argument;
 use aurcache_worker_core::enroll;
 use aurcache_worker_core::executor::Executor;
 use aurcache_worker_core::identity::Identity;
@@ -44,7 +45,10 @@ async fn main() -> Result<()> {
         )
     })?;
 
-    make_private(&cfg.dirs);
+    let local = make_private(&cfg.dirs.local);
+    for warning in startup_warnings(&cfg.dirs, &local) {
+        tracing::warn!("{warning}");
+    }
     if let Some(files) = cfg.credential.take() {
         // Once now, so that a key that the worker cannot use is left out
         // here, and does not fail every build.
@@ -77,49 +81,101 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Make the build directory mode 0700 when it is not there, and warn when it
-/// is open to others: a build can leave a setuid-root file in it, and Docker
-/// cannot bind a directory `nosuid`.
-fn make_private(dirs: &BuildDirs) {
-    let dir = &dirs.local;
-    let made = DirBuilder::new().recursive(true).mode(0o700).create(dir);
-    match made.and_then(|()| fs::metadata(dir)) {
-        Err(e) => tracing::warn!("creating {}: {e}", dir.display()),
-        Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
-            tracing::warn!("{}", open_warning(dirs, meta.permissions().mode()));
-        }
+/// Create `dir` mode 0700 when it is not there, and return its mode.
+///
+/// A directory that is there already keeps its mode: [`startup_warnings`]
+/// says what to do about one that is open.
+fn make_private(dir: &Path) -> std::io::Result<u32> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    Ok(fs::metadata(dir)?.permissions().mode())
+}
+
+/// What to warn of at startup about the build directory, given `local`, what
+/// [`make_private`] made of its local side.
+fn startup_warnings(dirs: &BuildDirs, local: &std::io::Result<u32>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(warning) = host_warning(dirs) {
+        warnings.push(warning);
+    }
+    match local {
+        Err(e) => warnings.push(format!(
+            "Cannot create the build directory {}: {e}. Create it, owned by this worker's \
+             user and mode 700, or set BUILD_ARTIFACT_DIR_LOCAL to the path at which this \
+             worker sees BUILD_ARTIFACT_DIR",
+            dirs.local.display()
+        )),
+        // A build can leave a setuid-root file in the directory, and Docker
+        // cannot bind it `nosuid`.
+        Ok(mode) if mode & 0o077 != 0 => warnings.push(open_warning(dirs, *mode)),
         Ok(_) => {}
     }
+    warnings
 }
 
 /// The warning for a build directory of mode `mode` that others can reach.
 ///
 /// It names the directory as the user sees it: the host side of the bind
 /// when the worker runs in a container, where `dirs.local` is a path inside
-/// that container.
+/// that container. A host side that is not a path is left out.
 fn open_warning(dirs: &BuildDirs, mode: u32) -> String {
     let mode = mode & 0o7777;
-    let chmod = format!("chmod 700 {}", shell_quote(&dirs.host));
-    let (place, fix) = if dirs.host == dirs.local {
-        (String::new(), format!("Run `{chmod}`"))
+    let chmod = |dir: &Path| format!("chmod 700 {}", quote_argument(&dir.to_string_lossy()));
+    let (subject, fix) = if !dirs.host.is_absolute() {
+        (
+            format!("The build directory {}", dirs.local.display()),
+            format!("Run `{}`", chmod(&dirs.local)),
+        )
+    } else if dirs.host == dirs.local {
+        (
+            format!("BUILD_ARTIFACT_DIR {}", dirs.host.display()),
+            format!("Run `{}`", chmod(&dirs.host)),
+        )
     } else {
         (
-            format!(" ({} in this container)", dirs.local.display()),
-            format!("On the Docker host, run `{chmod}`"),
+            format!(
+                "BUILD_ARTIFACT_DIR {} ({} in this container)",
+                dirs.host.display(),
+                dirs.local.display()
+            ),
+            format!("On the Docker host, run `{}`", chmod(&dirs.host)),
         )
     };
     format!(
-        "BUILD_ARTIFACT_DIR {}{place} is mode {mode:o}: whatever else can reach it can run \
-         a setuid file that a build leaves there. {fix}, and keep it owned by this worker's \
-         user. See {BUILD_DIR_DOCS}",
-        dirs.host.display()
+        "{subject} is mode {mode:o}: whatever else can reach it can run a setuid file that a \
+         build leaves there. {fix}, and keep it owned by this worker's user. See \
+         {BUILD_DIR_DOCS}"
     )
 }
 
-/// `path` as one word for a POSIX shell: in single quotes, each `'` in it
-/// written `'\''`.
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+/// The warning for a `BUILD_ARTIFACT_DIR` that is not an absolute path.
+///
+/// Each build binds a directory under it. Docker reads a source that is not
+/// absolute as a volume name, and refuses one with a `/` in it. Podman does
+/// too, except for a `./` or `../` path, which it reads from its service's
+/// working directory.
+fn host_warning(dirs: &BuildDirs) -> Option<String> {
+    let host = &dirs.host;
+    if host.is_absolute() {
+        return None;
+    }
+    let engines = match host.components().next() {
+        Some(Component::CurDir | Component::ParentDir) => {
+            "Docker refuses it as a volume name, and Podman reads it from its service's \
+             working directory, not from this worker's"
+        }
+        _ => {
+            "Docker and Podman read it as a volume name, and refuse to bind a build's \
+              directory inside a volume"
+        }
+    };
+    Some(format!(
+        "BUILD_ARTIFACT_DIR {} is not an absolute path. {engines}. Set BUILD_ARTIFACT_DIR to \
+         an absolute directory on the container host. If this worker runs in a container, \
+         mount that directory at {} in it. If this worker runs on the host, set \
+         BUILD_ARTIFACT_DIR_LOCAL to the same path. See {BUILD_DIR_DOCS}",
+        host.display(),
+        dirs.local.display()
+    ))
 }
 
 #[cfg(test)]
@@ -142,11 +198,11 @@ mod tests {
     fn the_directory_is_made_for_its_owner_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("above/builds");
-        make_private(&host_dirs(&dir));
+        assert_eq!(make_private(&dir).unwrap() & 0o777, 0o700);
         assert_eq!(mode(&dir), 0o700);
         // One that is there already is left as it is, only warned about.
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        make_private(&host_dirs(&dir));
+        assert_eq!(make_private(&dir).unwrap() & 0o777, 0o755);
         assert_eq!(mode(&dir), 0o755);
     }
 
@@ -167,7 +223,7 @@ mod tests {
             "{warning}"
         );
         assert!(
-            warning.contains("On the Docker host, run `chmod 700 '/srv/aurcache/builds'`"),
+            warning.contains("On the Docker host, run `chmod 700 /srv/aurcache/builds`"),
             "{warning}"
         );
         assert!(warning.ends_with(BUILD_DIR_DOCS), "{warning}");
@@ -178,7 +234,7 @@ mod tests {
             "{warning}"
         );
         assert!(
-            warning.contains("Run `chmod 700 '/var/lib/builds'`"),
+            warning.contains("Run `chmod 700 /var/lib/builds`"),
             "{warning}"
         );
     }
@@ -194,8 +250,107 @@ mod tests {
         );
         let warning = open_warning(&host_dirs(Path::new("/srv/it's")), 0o755);
         assert!(
-            warning.contains(r"Run `chmod 700 '/srv/it'\''s'`"),
+            warning.contains(r#"Run `chmod 700 '/srv/it'"'"'s'`"#),
             "{warning}"
+        );
+    }
+
+    /// The directories of a worker in a container, whose `BUILD_ARTIFACT_DIR`
+    /// is `host`.
+    fn in_container(host: &str) -> BuildDirs {
+        BuildDirs {
+            host: host.into(),
+            local: "/app/builds".into(),
+        }
+    }
+
+    /// The steps that follow either text for a path that is not absolute.
+    const HOST_STEPS: &str = "Set BUILD_ARTIFACT_DIR to an absolute directory on the container \
+                              host. If this worker runs in a container, mount that directory at \
+                              /app/builds in it. If this worker runs on the host, set \
+                              BUILD_ARTIFACT_DIR_LOCAL to the same path.";
+
+    /// An absolute directory that only its owner can reach is not warned of.
+    #[test]
+    fn a_private_absolute_directory_gives_no_warning() {
+        let dirs = in_container("/srv/aurcache/builds");
+        assert_eq!(startup_warnings(&dirs, &Ok(0o40700)), Vec::<String>::new());
+    }
+
+    /// An absolute directory that others can reach is told to be `chmod`ed.
+    #[test]
+    fn an_open_absolute_directory_gives_the_chmod() {
+        let dirs = in_container("/srv/aurcache/builds");
+        let warnings = startup_warnings(&dirs, &Ok(0o40755));
+        assert_eq!(warnings, vec![open_warning(&dirs, 0o40755)]);
+    }
+
+    /// A volume name cannot hold build directories: the fix is a host
+    /// directory. Whether the local side is open is still checked, and its
+    /// fix names the local path, as the volume name is not one.
+    #[test]
+    fn a_volume_name_is_told_to_be_a_host_directory() {
+        let dirs = in_container("artifact_cache");
+        let warnings = startup_warnings(&dirs, &Ok(0o40755));
+        let [volume, open] = warnings.as_slice() else {
+            panic!("{warnings:?}");
+        };
+        assert!(
+            volume.starts_with(
+                "BUILD_ARTIFACT_DIR artifact_cache is not an absolute path. Docker and \
+                 Podman read it as a volume name"
+            ),
+            "{volume}"
+        );
+        assert!(volume.contains(HOST_STEPS), "{volume}");
+        assert!(!volume.contains("chmod"), "{volume}");
+        assert!(volume.ends_with(BUILD_DIR_DOCS), "{volume}");
+        assert!(
+            open.starts_with("The build directory /app/builds is mode 755:"),
+            "{open}"
+        );
+        assert!(open.contains("Run `chmod 700 /app/builds`"), "{open}");
+
+        let warnings = startup_warnings(&dirs, &Ok(0o40700));
+        assert_eq!(warnings, vec![volume.clone()]);
+    }
+
+    /// Podman binds a `./` or `../` path from its own working directory, so
+    /// it is told apart from a volume name.
+    #[test]
+    fn a_relative_path_is_told_to_be_absolute() {
+        for host in ["./builds", "../builds"] {
+            let warnings = startup_warnings(&in_container(host), &Ok(0o40700));
+            let [relative] = warnings.as_slice() else {
+                panic!("{warnings:?}");
+            };
+            assert!(
+                relative.starts_with(&format!(
+                    "BUILD_ARTIFACT_DIR {host} is not an absolute path. Docker refuses it as a \
+                     volume name, and Podman reads it from its service's working directory"
+                )),
+                "{relative}"
+            );
+            assert!(relative.contains(HOST_STEPS), "{relative}");
+        }
+    }
+
+    /// A directory that the worker cannot create is told how to make it.
+    #[test]
+    fn a_directory_not_created_is_told_how_to_make_it() {
+        let dirs = in_container("/srv/aurcache/builds");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let warnings = startup_warnings(&dirs, &Err(denied));
+        let [missing] = warnings.as_slice() else {
+            panic!("{warnings:?}");
+        };
+        assert!(
+            missing.starts_with("Cannot create the build directory /app/builds: "),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("set BUILD_ARTIFACT_DIR_LOCAL"),
+            "{missing}"
         );
     }
 }

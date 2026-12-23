@@ -94,11 +94,42 @@ mod tests {
     #[test]
     fn only_an_open_vsock_is_warned_of() {
         assert_eq!(seccomp::Vsock::Refused.warning(), None);
-        let warning = seccomp::Vsock::Open("no seccomp filter".into())
+
+        let warning = seccomp::Vsock::Open(seccomp::Unfiltered::NoFilter)
             .warning()
             .unwrap();
         assert!(
-            warning.contains("AF_VSOCK is not refused (no seccomp filter)"),
+            warning.starts_with(
+                "aurcache-sandbox: WARNING: AF_VSOCK is not refused (no seccomp filter is \
+                 written for this architecture), so in a virtual machine"
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.ends_with(
+                "To close it, disable vsock in the virtual machine (blacklist the vsock \
+                 modules, or use a kernel without vsock)."
+            ),
+            "{warning}"
+        );
+
+        let warning = seccomp::Vsock::Open(seccomp::Unfiltered::Unsupported(
+            "Invalid argument (os error 22)".into(),
+        ))
+        .warning()
+        .unwrap();
+        assert!(
+            warning.starts_with(
+                "aurcache-sandbox: WARNING: AF_VSOCK is not refused (no seccomp filter can be \
+                 installed here: Invalid argument (os error 22)), so in a virtual machine"
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.ends_with(
+                "To refuse it, run on a CPU that runs this architecture natively, not under \
+                 qemu's user-mode emulation, with a kernel that has CONFIG_SECCOMP_FILTER."
+            ),
             "{warning}"
         );
     }
