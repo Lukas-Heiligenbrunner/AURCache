@@ -70,8 +70,9 @@ container.
 
 The worker creates the directory with mode `0700` when it is not there, and
 warns at startup when it is open to others: keep it `0700`, owned by the
-worker's user
-([why](../overview/upgrading.md#from-0-6)). To fix one that is open, run
+worker's user. Root in a build container can leave a setuid-root file in the
+directory. Another user on the host, or a PKGBUILD parse in the hybrid image,
+can then run that file. To fix one that is open, run
 `chmod 700` on the directory on the Docker host: the path that
 `BUILD_ARTIFACT_DIR` names, not the path inside the worker's container.
 
