@@ -27,7 +27,7 @@ impl Var {
     }
 
     /// Its value whatever its encoding, as [`std::env::var_os`] reads it: for
-    /// a path.
+    /// a path, or for a value read as raw bytes.
     #[must_use]
     pub fn get_os(self) -> Option<std::ffi::OsString> {
         std::env::var_os(self.0)
@@ -56,7 +56,7 @@ pub const LOG_LEVEL: Var = Var("LOG_LEVEL");
 pub const LOG_STYLE: Var = Var("LOG_STYLE");
 /// The timezone schedules are read in.
 pub const TZ: Var = Var("TZ");
-/// Signs the session cookies.
+/// Signs the OAuth session cookies: 32 bytes or more.
 pub const SECRET_KEY: Var = Var("SECRET_KEY");
 /// Where workers reach the pacman repository.
 pub const AURCACHE_PUBLIC_URL: Var = Var("AURCACHE_PUBLIC_URL");

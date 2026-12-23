@@ -17,7 +17,9 @@ use aurcache_utils::snapshot::SnapshotStore;
 use aurcache_utils::worker_enroll::EnrollmentPolicy;
 use rocket::config::SecretKey;
 use rocket::fairing::AdHoc;
+use rocket::figment::Profile;
 use rocket::http::private::cookie::Key;
+use rocket::shield::{Hsts, Shield};
 use rocket::{Config, catchers, routes};
 use rocket_async_compression::{Compression, Level};
 use rocket_oauth2::HyperRustlsAdapter;
@@ -31,17 +33,105 @@ use utoipa::{Modify, OpenApi, openapi::security::SecurityScheme};
 use utoipa_redoc::{Redoc, Servable as _};
 use utoipa_scalar::{Scalar, Servable as _};
 
-fn get_secret_key() -> SecretKey {
-    if let Ok(secret_key) = aurcache_common::server_env::SECRET_KEY.get() {
-        SecretKey::from(secret_key.as_bytes())
-    } else {
-        warn!("`SECRET_KEY` env not set, generating random key.");
-        SecretKey::from(
-            Key::try_generate()
-                .expect("no secure RNG available to generate a cookie key")
-                .master(),
-        )
+/// The shortest `SECRET_KEY`, in bytes, that Rocket derives a key from.
+const MIN_SECRET_KEY_BYTES: usize = 32;
+/// The length, in bytes, from which Rocket uses a `SECRET_KEY` as the key itself.
+const MASTER_KEY_BYTES: usize = 64;
+
+/// What `SECRET_KEY` gives the key that signs the OAuth session cookies.
+#[derive(Debug, PartialEq)]
+enum SessionKey {
+    Configured(SecretKey),
+    /// Not set, or empty.
+    Missing,
+    /// Shorter than [`MIN_SECRET_KEY_BYTES`]: its length in bytes.
+    TooShort(usize),
+}
+
+impl SessionKey {
+    /// The key from the raw bytes of `SECRET_KEY`, not decoded as base64 or
+    /// hex: a value already set must keep the key that it gives.
+    fn from_value(value: Option<&[u8]>) -> Self {
+        match value {
+            None | Some([]) => Self::Missing,
+            Some(bytes) if bytes.len() >= MASTER_KEY_BYTES => {
+                Self::Configured(SecretKey::from(bytes))
+            }
+            Some(bytes) if bytes.len() >= MIN_SECRET_KEY_BYTES => {
+                Self::Configured(SecretKey::derive_from(bytes))
+            }
+            Some(bytes) => Self::TooShort(bytes.len()),
+        }
     }
+}
+
+/// How to set `SECRET_KEY`, said by every warning about it.
+const SECRET_KEY_FIX: &str = "To keep sign-ins across restarts, set SECRET_KEY to 32 or more random \
+     characters. The output of `openssl rand -base64 32` is a good value.";
+
+const MISSING_KEY_PROBLEM: &str = "SECRET_KEY is not set.";
+
+/// The problem with a `SECRET_KEY` of `len` bytes, too short for a key.
+fn short_key_problem(len: usize) -> String {
+    format!(
+        "SECRET_KEY is too short for a key: it has {len} bytes, and a key needs \
+         {MIN_SECRET_KEY_BYTES} or more."
+    )
+}
+
+/// The effect of `problem` with OAuth, and how to fix it.
+fn sign_in_message(problem: &str) -> String {
+    format!(
+        "{problem} So the server makes a new key at each start, and users must sign in again \
+         after each restart. {SECRET_KEY_FIX}"
+    )
+}
+
+/// The effect of `problem` without OAuth.
+fn unused_key_message(problem: &str) -> String {
+    format!(
+        "{problem} So the server makes a new key at each start. Only OAuth sign-in uses this \
+         key, and OAuth is not configured."
+    )
+}
+
+/// The key that signs the API listener's private cookies: the OAuth session
+/// and the state of a sign-in in progress. Without OAuth, nothing uses it.
+fn session_key(is_oauth_enabled: bool) -> SecretKey {
+    let value = aurcache_common::server_env::SECRET_KEY.get_os();
+    let problem = match SessionKey::from_value(value.as_ref().map(|v| v.as_encoded_bytes())) {
+        SessionKey::Configured(key) => return key,
+        SessionKey::Missing => MISSING_KEY_PROBLEM.to_owned(),
+        SessionKey::TooShort(len) => short_key_problem(len),
+    };
+    if is_oauth_enabled {
+        warn!("{}", sign_in_message(&problem));
+    } else {
+        info!("{}", unused_key_message(&problem));
+    }
+    random_key()
+}
+
+/// A new random key: for the listeners that set no cookies, and for the API
+/// listener when `SECRET_KEY` gives no key. Rocket refuses to launch a
+/// release build without a key.
+fn random_key() -> SecretKey {
+    SecretKey::from(
+        Key::try_generate()
+            .expect("no secure RNG available to generate a cookie key")
+            .master(),
+    )
+}
+
+/// Rocket's default Shield for a TLS listener, with the HSTS policy that
+/// Rocket enables by itself outside the debug profile. Rocket warns when it
+/// enables that policy, but not when the Shield already has it.
+fn tls_shield(profile: &Profile) -> Shield {
+    let shield = Shield::default();
+    if *profile == Config::DEBUG_PROFILE {
+        return shield;
+    }
+    shield.enable(Hsts::default())
 }
 
 /// Build the mutual-TLS configuration for the worker protocol port: a server
@@ -184,14 +274,14 @@ pub fn init_api(
     listen: ListenAddresses,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let oauth = oauth_from_env().ok();
+
         let config = Config {
             address: listen.api.ip(),
             port: listen.api.port(),
-            secret_key: get_secret_key(),
+            secret_key: session_key(oauth.is_some()),
             ..Default::default()
         };
-
-        let oauth = oauth_from_env().ok();
 
         // An allowlist restricts who may *sign in*, so it does nothing at all
         // without OAuth: every request is already authenticated when OAuth is
@@ -304,7 +394,7 @@ pub fn init_worker_api(
         let config = Config {
             address: listen.worker.ip(),
             port: listen.worker.port(),
-            secret_key: get_secret_key(),
+            secret_key: random_key(),
             tls: Some(tls),
             ..Default::default()
         };
@@ -313,10 +403,15 @@ pub fn init_worker_api(
             "Starting remote-worker mTLS protocol listener on {}",
             listen.worker
         );
-        let launch_result = rocket::custom(config)
+        let rocket = rocket::custom(config);
+        // Browsers ignore the HSTS header here: they do not trust the
+        // internal CA.
+        let shield = tls_shield(rocket.figment().profile());
+        let launch_result = rocket
             // A worker enrolling or being auto-approved is worth a line in the
             // log, and this listener is where both happen.
             .manage(activity)
+            .attach(shield)
             .attach(FailedRequests)
             .register("/", catchers![plain_status])
             .manage(db)
@@ -343,7 +438,7 @@ pub fn init_repo(repo: Arc<Repository>, address: SocketAddr) -> JoinHandle<()> {
         let config = Config {
             address: address.ip(),
             port: address.port(),
-            secret_key: get_secret_key(),
+            secret_key: random_key(),
             ..Default::default()
         };
 
@@ -364,8 +459,85 @@ pub fn init_repo(repo: Arc<Repository>, address: SocketAddr) -> JoinHandle<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::ApiDoc;
+    use super::{
+        ApiDoc, Config, Hsts, MISSING_KEY_PROBLEM, SecretKey, SessionKey, short_key_problem,
+        sign_in_message, tls_shield, unused_key_message,
+    };
     use utoipa::OpenApi as _;
+
+    /// What `openssl rand -base64 32` prints: 44 characters.
+    const OPENSSL_EXAMPLE: &str = "q3Jf0m2V8yXw1L5pZ9nC4tR7uE6aH0bK2sD8gF1jM3o=";
+
+    /// The first `len` bytes of a value made of `OPENSSL_EXAMPLE` repeated.
+    fn value_of(len: usize) -> Vec<u8> {
+        OPENSSL_EXAMPLE.repeat(2).as_bytes()[..len].to_vec()
+    }
+
+    #[test]
+    fn the_suggested_value_gives_a_key() {
+        assert_eq!(OPENSSL_EXAMPLE.len(), 44);
+        assert_eq!(
+            SessionKey::from_value(Some(OPENSSL_EXAMPLE.as_bytes())),
+            SessionKey::Configured(SecretKey::derive_from(OPENSSL_EXAMPLE.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn a_value_of_32_to_63_bytes_derives_a_key() {
+        for len in [32, 63] {
+            let value = value_of(len);
+            assert_eq!(
+                SessionKey::from_value(Some(value.as_slice())),
+                SessionKey::Configured(SecretKey::derive_from(&value)),
+                "{len} bytes"
+            );
+        }
+    }
+
+    /// A value of 64 bytes or more is the key itself, as in 0.6.0, so a
+    /// value already in use keeps the same key.
+    #[test]
+    fn a_value_of_64_bytes_or_more_is_the_key_itself() {
+        for len in [64, 88] {
+            let value = value_of(len);
+            assert_eq!(
+                SessionKey::from_value(Some(value.as_slice())),
+                SessionKey::Configured(SecretKey::from(value.as_slice())),
+                "{len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_empty_or_missing_value_gives_no_key() {
+        assert_eq!(
+            SessionKey::from_value(Some(value_of(31).as_slice())),
+            SessionKey::TooShort(31)
+        );
+        assert_eq!(SessionKey::from_value(Some(&[])), SessionKey::Missing);
+        assert_eq!(SessionKey::from_value(None), SessionKey::Missing);
+    }
+
+    #[test]
+    fn the_messages_say_how_to_fix_the_key() {
+        let short = short_key_problem(12);
+        assert!(short.contains("it has 12 bytes"), "{short}");
+        for problem in [MISSING_KEY_PROBLEM, short.as_str()] {
+            let message = sign_in_message(problem);
+            assert!(message.starts_with(problem), "{message}");
+            assert!(message.contains("set SECRET_KEY"), "{message}");
+            assert!(message.contains("`openssl rand -base64 32`"), "{message}");
+            assert!(unused_key_message(problem).starts_with(problem));
+        }
+    }
+
+    /// Rocket enables HSTS by itself on a TLS listener only outside the debug
+    /// profile, and the worker listener does the same.
+    #[test]
+    fn the_tls_shield_enables_hsts_outside_the_debug_profile() {
+        assert!(!tls_shield(&Config::DEBUG_PROFILE).is_enabled::<Hsts>());
+        assert!(tls_shield(&Config::RELEASE_PROFILE).is_enabled::<Hsts>());
+    }
 
     /// The document `/docs` serves builds, and carries the routes whose
     /// bodies are not JSON -- the ones easiest to leave out.
