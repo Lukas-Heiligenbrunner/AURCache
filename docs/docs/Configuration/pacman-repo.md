@@ -314,17 +314,30 @@ elsewhere with `AURCACHE_SIGNING_KEY_FILE`.
   `curl -fsSL …/api/repo/key | gpg --import` then
   `gpg --keyserver keyserver.ubuntu.com --send-keys <fingerprint>`.
 
-Turning signing off removes the databases' signatures at the next start, since
-the databases are written unsigned from then on. A package already published
-keeps its signature, beside it and in `repo.db`, as long as it stays
-published; publishing its package again — a new version, or a rebuild under
-the same file name — publishes it unsigned and takes the old signature away
-with the file it signed. pacman checks every signature it finds, even with
-signatures optional, and those that stay verify only against the key. So a
-client that trusts the key can go back to `SigLevel = Optional TrustAll`,
-while one that never trusted it refuses each package still signed until that
-package is published again: trust the key there, or set it to `SigLevel =
-Never` meanwhile.
+### Disabling signing
+
+1. Set `AURCACHE_SIGN=false` on the server. Then restart the server. When it
+   starts, it removes the signatures of the databases. From then on, it
+   writes the databases unsigned.
+2. On each client that sets `SigLevel = Required` for the repository, set
+   `SigLevel = Optional TrustAll` again.
+3. On each client, delete the copies of the database signatures that pacman
+   keeps. Otherwise pacman checks the new database against them, and refuses
+   it. Then download the databases again:
+   `sudo rm -f "$(pacman-conf DBPath)/sync/<repo>.db.sig" "$(pacman-conf DBPath)/sync/<repo>.files.sig" && sudo pacman -Syy`.
+
+Replace `<repo>` with the name of the repository: `repo`, unless
+`AURCACHE_REPO_NAME` gives another.
+
+A package that the server published before keeps its signature while it
+stays published. When the server publishes the package again, the new file
+has no signature. When the new file has the same name as the old one, the
+server also removes the old signature.
+
+pacman checks every signature that it finds, also when signatures are
+optional. Thus a client that does not trust the key refuses each package that
+is still signed. On such a client, trust the key. You can also set
+`SigLevel = Never` until the server publishes each package again.
 
 ### Replacing the key
 
