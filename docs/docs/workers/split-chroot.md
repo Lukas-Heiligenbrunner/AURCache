@@ -587,7 +587,9 @@ its own, `inet aurcache_worker_<id>`, named after the worker's fingerprint so
 that workers sharing a network namespace each keep theirs. For each
 connection a build makes, in this order:
 
-1. DNS to the resolvers in the worker's `/etc/resolv.conf` is allowed.
+1. DNS is allowed to the resolvers in the worker's `/etc/resolv.conf`, and to
+   the stub resolver of a systemd-resolved that runs beside the worker. If
+   that file names no resolver, DNS to `127.0.0.1` is allowed.
 2. **The allowlist is allowed**, exact `host:port` pairs: the hosts named by
    the `Server =` lines of the build's `pacman.conf` (AURCache's repository, a
    LAN mirror, the mirrorlist that AURCache sends), and `WORKER_BUILD_ALLOW`.

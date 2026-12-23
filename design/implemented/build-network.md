@@ -40,7 +40,10 @@ explicitly. For each address family, in order:
    only matters on a host whose own ruleset assigns one: there, a server that
    a build may reach could have it admitted to further connections that the
    server names.
-2. DNS to the resolvers in the worker's `resolv.conf`: accept.
+2. DNS to the resolvers in the worker's `resolv.conf`, and to
+   systemd-resolved's stub where there is one: accept. `systemd-nspawn` gives
+   a build the stub while resolved listens on it, whatever `resolv.conf` says.
+   A `resolv.conf` that names no server stands for `127.0.0.1`, as in libc.
 3. **The allowlist** (below): accept those exact `address:port` pairs.
 4. **Local destinations: reject.** That covers:
    - fixed ranges: loopback, 0/8, 10/8, 172.16/12, 192.168/16, 169.254/16,

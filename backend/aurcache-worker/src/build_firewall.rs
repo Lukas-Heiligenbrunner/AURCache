@@ -12,7 +12,8 @@
 //! For every connection a build makes, in this order:
 //!
 //! 1. established and related traffic: accepted;
-//! 2. DNS to the resolvers in the worker's `resolv.conf`: accepted;
+//! 2. DNS to the resolvers that a build can be given ([`build_resolvers`]):
+//!    accepted;
 //! 3. the allowlist, exact `host:port` pairs (the `Server =` lines of the
 //!    build's `pacman.conf`, `WORKER_BUILD_ALLOW`): accepted;
 //! 4. local destinations ([`local`]: fixed ranges and the worker's links),
@@ -69,7 +70,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -210,7 +211,7 @@ fn matching(cgroup: &CgroupName) -> String {
 /// What one build may and may not reach, every name resolved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
-    /// The worker's DNS resolvers.
+    /// The DNS resolvers that a build can be given.
     pub resolvers: Vec<IpAddr>,
     /// The allowlist.
     pub allowed: Vec<SocketAddr>,
@@ -662,8 +663,28 @@ pub fn removal_script(table: &Table, found: &Installed) -> String {
     s
 }
 
+/// The host's `resolv.conf`, which serves downloads outside the container, and
+/// the container unless systemd-resolved listens on its stub.
+const HOST_RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// What nspawn gives the container as its `resolv.conf` while systemd-resolved
+/// listens on its stub.
+const STUB_RESOLV_CONF: &str = "/run/systemd/resolve/stub-resolv.conf";
+
+/// The [`resolvers`] that a build can be given by `host` and by `stub`, which
+/// exists only on a host with systemd-resolved.
+fn build_resolvers(host: &Path, stub: &Path) -> Vec<IpAddr> {
+    let mut found = resolvers(&std::fs::read_to_string(host).unwrap_or_default());
+    if let Ok(stub) = std::fs::read_to_string(stub) {
+        found.extend(resolvers(&stub));
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
 /// The `nameserver` lines of a `resolv.conf`, a link-local address's zone
-/// dropped.
+/// dropped. Without any, `127.0.0.1`, which libc then asks.
 #[must_use]
 pub fn resolvers(resolv_conf: &str) -> Vec<IpAddr> {
     let mut found: Vec<IpAddr> = resolv_conf
@@ -675,6 +696,9 @@ pub fn resolvers(resolv_conf: &str) -> Vec<IpAddr> {
             addr.split('%').next()?.parse().ok()
         })
         .collect();
+    if found.is_empty() {
+        found.push(Ipv4Addr::LOCALHOST.into());
+    }
     found.sort_unstable();
     found.dedup();
     found
@@ -863,10 +887,9 @@ fn resolve(
     allowed.sort_unstable();
     allowed.dedup();
 
-    let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     Ok(Resolved {
         policy: Policy {
-            resolvers: resolvers(&resolv),
+            resolvers: build_resolvers(Path::new(HOST_RESOLV_CONF), Path::new(STUB_RESOLV_CONF)),
             allowed,
             protocol,
             local_network: inputs.local_network,
@@ -1743,7 +1766,6 @@ pub fn explain(refusal: &Refusal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     fn cgroup(path: &str) -> CgroupName {
         CgroupName {
@@ -2393,6 +2415,28 @@ mod tests {
         let conf = "# comment\nsearch lan\nnameserver 127.0.0.53\nnameserver fe80::1%eth0\n\
                     nameserver 127.0.0.53\noptions edns0\n";
         assert_eq!(resolvers(conf), [ip("127.0.0.53"), ip("fe80::1")]);
+        assert_eq!(resolvers("search lan\n"), [ip("127.0.0.1")]);
+    }
+
+    #[test]
+    fn a_build_may_use_the_hosts_resolvers_and_resolveds_stub() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("resolv.conf");
+        let stub = dir.path().join("stub-resolv.conf");
+        assert_eq!(build_resolvers(&host, &stub), [ip("127.0.0.1")]);
+        std::fs::write(&host, "nameserver 192.168.1.1").unwrap();
+        assert_eq!(build_resolvers(&host, &stub), [ip("192.168.1.1")]);
+
+        std::fs::write(&stub, "nameserver 127.0.0.53\noptions edns0 trust-ad\n").unwrap();
+        assert_eq!(
+            build_resolvers(&host, &stub),
+            [ip("127.0.0.53"), ip("192.168.1.1")]
+        );
+        std::fs::write(&host, "search lan\n").unwrap();
+        assert_eq!(
+            build_resolvers(&host, &stub),
+            [ip("127.0.0.1"), ip("127.0.0.53")]
+        );
     }
 
     #[test]
