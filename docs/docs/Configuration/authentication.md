@@ -18,6 +18,7 @@ Setup the following Environment Variables to enable OAuth2 authentication:
 | OAUTH_CLIENT_ID     | String | Oauth client ID                                                   | null    |
 | OAUTH_CLIENT_SECRET | String | Oauth client Secret                                               | null    |
 | OAUTH_ALLOWED_USERS | String | Email addresses allowed to sign in (see below)                    | null    |
+| SECRET_KEY          | String | 32 or more random characters that sign the session cookies, for example the output of `openssl rand -base64 32`. Without it, users must sign in again after each restart | Random |
 
 I've tested this with Authentik, but it should work with any OAuth2 provider if it follows the spec.
 
@@ -81,6 +82,7 @@ services:
       - OAUTH_USERINFO_URI=https://sso.heili.eu/application/o/userinfo/
       - OAUTH_CLIENT_ID=<CLIENT_ID_HERE>
       - OAUTH_CLIENT_SECRET=<CLIENT_SECRET_HERE>
+      - SECRET_KEY=<SECRET_KEY_HERE>
     networks:
       aurcache_network:
 
