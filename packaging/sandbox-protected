@@ -11,7 +11,8 @@
 # known, while the set of files a build legitimately reads is neither.
 #
 # Keep this file readable by the build user, which the sandbox reads it as: it
-# lists paths, not secrets, and one that user cannot read refuses every build.
+# lists paths, not secrets. If that user cannot read it, it protects nothing,
+# and each build log has a warning.
 
 # Build credentials: the SSH key used to fetch authenticated sources, which
 # the worker generates and keeps in `ssh/`. Nothing writes `secrets/`, but a

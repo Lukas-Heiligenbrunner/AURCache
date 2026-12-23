@@ -460,14 +460,24 @@ every other build's PKGBUILD code able to reach its agent by path. It holds no
 named key again until it restarts, and a build whose package names one goes
 ahead without it. Reading the policy as the build user is the point: that user
 cannot read a policy at `0600 root`, and a check made with the worker's rights
-would pass where the sandbox's would not. The sandbox refuses a build outright
-whenever its policy file exists but cannot be read, so such a policy cannot
-leave builds unconfined, the other protected secrets included. The directory
-is an argument because the worker's data directory is its own configuration,
-which the sandbox, reached through `sudo` with the worker's environment gone,
-never sees. A sandbox from before the question refuses it as a usage error,
-which reads as not having the rule. The worker keeps its default key, which
-every build may have anyway. This follows how a build limit the machine's own
+would pass where the sandbox's would not. A policy file that exists but that
+the build user cannot read, for a reason that lasts (for example no
+permission, a directory or a symlink to nothing: `docs/docs/setup/native.md`
+has the full list), protects nothing: builds go on with a warning
+in their log. That is a trade-off: an upgrade does not stop such a worker, but
+the paths that the file names stay readable to builds until it is fixed. A
+file that becomes unreadable during a build is one more way for the policy to
+change under a running build, as deleting, masking or emptying it already
+was: the steps after the change protect nothing, and the named keys' agents
+stay up until the next build start stops them. So change the file between
+builds, or restart the worker after a change. Other cases refuse every
+build, for example a FIFO or a device that the build user can open, or an
+error that can pass (such as `EIO`). The directory is an
+argument because the worker's data directory is its own configuration, which
+the sandbox, reached through `sudo` with the worker's environment gone, never
+sees. A sandbox from before the question refuses it as a usage error, which
+reads as not having the rule. The worker keeps its default key, which every
+build may have anyway. This follows how a build limit the machine's own
 environment sets is treated when the machine cannot enforce it, where builds
 are refused rather than run without it; here only the named keys are refused,
 and builds that name them go ahead without.

@@ -37,8 +37,12 @@
 //! - **Reads**: everything except the paths listed in [`PROTECTED_PATHS_FILE`]
 //!   -- the worker's own secrets. A build legitimately reads most of the
 //!   filesystem, and reading is not how one build corrupts another; what must
-//!   stay secret is short and known. With no list, reads are not restricted;
-//!   a list that exists but cannot be read refuses the build.
+//!   stay secret is short and known. With no list, reads are not restricted.
+//!   A link to `/dev/null` in its place, which masks the list, is no list.
+//!   A list that is there but cannot be read ([`Ignored`]) protects nothing
+//!   either, and the build log has a warning. A FIFO, a device or a list too
+//!   large that the build user can open, or an error that can pass, such as
+//!   `EIO`, refuses the build.
 //! - **UNIX sockets**: on a kernel whose Landlock has
 //!   `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ABI 9), a build may connect to the
 //!   pathname sockets the reads above allow and to nothing beneath a protected
@@ -107,8 +111,9 @@ struct Request {
 
 /// Why a build was not run.
 enum Failure {
-    /// The protected-path list cannot be read, or names a path under a
-    /// directory that does not exist.
+    /// The protected-path list is a FIFO or a device, is too large, could not
+    /// be read for a reason that can pass, or names a path under a directory
+    /// that does not exist.
     BadPolicy(String),
     /// Landlock could not be applied in full.
     Unconfined(String),
@@ -166,7 +171,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Request, Strin
 ///
 /// Asked of the same checks a build makes, as the user this runs as, so it
 /// cannot say yes where that user's build would not hold to it: a policy that
-/// user cannot read refuses its every build.
+/// user cannot read protects nothing from its builds.
 pub fn capabilities(args: impl Iterator<Item = OsString>) -> ExitCode {
     let agents = match parse_capabilities_args(args) {
         Ok(agents) => agents,
@@ -214,10 +219,18 @@ enum AgentSockets {
     KernelCannot,
     /// There is no list, or it lists nothing: nothing is protected.
     NothingProtected,
+    /// The list is there but cannot be read: nothing is protected.
+    Ignored {
+        /// What is wrong with it ([`Ignored::what`]).
+        what: String,
+        /// How to fix it ([`Ignored::fix`]).
+        fix: String,
+    },
     /// The list names only `/`, which is ignored: nothing is protected.
     OnlyRoot,
-    /// The list cannot be read, or names a path under a missing directory:
-    /// every build is refused.
+    /// The list is a FIFO or a device, is too large, could not be read for a
+    /// reason that can pass, or names a path under a missing directory: every
+    /// build is refused.
     BadPolicy(String),
     /// The list does not protect the agents' directory.
     AgentsUnprotected(PathBuf),
@@ -226,11 +239,18 @@ enum AgentSockets {
 /// The [`AgentSockets`] for `agents`, from whether this kernel can restrict
 /// UNIX sockets (`kernel_can`) and the protected-path list as it was read,
 /// or why it could not be.
-fn agent_sockets(kernel_can: bool, policy: &Result<Policy, String>, agents: &Path) -> AgentSockets {
-    // A policy every build is refused under first: it is the gap that
-    // matters most, whatever the kernel.
+fn agent_sockets(kernel_can: bool, policy: &Result<Listed, String>, agents: &Path) -> AgentSockets {
+    // A list that is wrong first, whatever the kernel: it is what an
+    // administrator must fix.
     let (protected, roots) = match policy {
-        Ok(Policy { protected, roots }) => (protected, roots),
+        Ok(Listed::Read(Policy { protected, roots })) => (protected, roots),
+        Ok(Listed::Ignored(ignored)) => {
+            let file = Path::new(PROTECTED_PATHS_FILE);
+            return AgentSockets::Ignored {
+                what: ignored.what(file),
+                fix: ignored.fix(file),
+            };
+        }
         Err(e) => return AgentSockets::BadPolicy(e.clone()),
     };
     if let Err(e) = check_parents(protected) {
@@ -281,6 +301,9 @@ fn capability_line(sockets: &AgentSockets) -> String {
             "no policy ({PROTECTED_PATHS_FILE} is missing or lists nothing, so builds \
              are not kept from any path)"
         ),
+        AgentSockets::Ignored { what, fix } => {
+            format!("no policy ({what}, so builds are not kept from any path; {fix})")
+        }
         AgentSockets::OnlyRoot => format!(
             "no policy ({PROTECTED_PATHS_FILE} names only `/`, which protects nothing and is \
              ignored, so builds are not kept from any path; list the directories to protect, \
@@ -299,7 +322,13 @@ fn capability_line(sockets: &AgentSockets) -> String {
 /// Confine this process and exec the program; returns only on failure.
 fn run(request: &Request) -> Result<Infallible, Failure> {
     let file = Path::new(PROTECTED_PATHS_FILE);
-    let Policy { protected, roots } = protected_paths(file).map_err(Failure::BadPolicy)?;
+    let Policy { protected, roots } = match protected_paths(file).map_err(Failure::BadPolicy)? {
+        Listed::Read(policy) => policy,
+        Listed::Ignored(ignored) => {
+            eprintln!("{}", ignored.warning(file));
+            Policy::default()
+        }
+    };
     crate::warn_about_roots(
         &roots,
         &format!("the protected-path list {}", file.display()),
@@ -343,8 +372,9 @@ fn run(request: &Request) -> Result<Infallible, Failure> {
 /// The *parent* must exist, though. A typo there -- `/vr/lib/...` for
 /// `/var/lib/...` -- would leave the real directory granted wholesale,
 /// producing a policy that reads as protection and is not. It is checked
-/// where the path really is ([`protected_paths`]), so a dangling link into a
-/// missing directory is refused the same way.
+/// where the path is protected ([`placed`]), so a path reached through a
+/// symlink into a missing directory is refused the same way. A listed path
+/// that is itself such a link is not: it is placed where the link is.
 fn check_parents(protected: &[PathBuf]) -> Result<(), String> {
     for path in protected {
         let parent = path.parent().unwrap_or_else(|| Path::new("/"));
@@ -428,24 +458,19 @@ fn resolve_unix_supported() -> bool {
 /// a shell, a `#` at the start of a line or after whitespace begins one, and a
 /// `#` within a path, as in `/srv/a#b`, is part of it.
 ///
-/// A file that exists but cannot be read is an error, never an empty list: a
-/// policy at `0600 root` reads as missing to the build user this runs as, and
-/// taking that for "protect nothing" would leave every secret it lists
-/// readable while looking exactly like a confined build.
+/// A list that is there but cannot be read protects nothing as well
+/// ([`Listed::Ignored`]): the build runs, and its log says why and what to
+/// fix. A FIFO, a device other than `/dev/null` or a list larger than
+/// [`MAX_POLICY_BYTES`] that can be opened, or an error that can pass
+/// ([`listed_after`]), is an error instead.
 ///
-/// Each listed path is protected where it really is, whether or not it exists
-/// yet. One that really is `/` is left out ([`crate::without_root`]).
-fn protected_paths(file: &Path) -> Result<Policy, String> {
+/// Each listed path is protected where it really is ([`placed`]), whether or
+/// not it exists yet. One that really is `/` is left out
+/// ([`crate::without_root`]).
+fn protected_paths(file: &Path) -> Result<Listed, String> {
     let contents = match read_policy(file) {
         Ok(contents) => contents,
-        // Missing only when there is nothing by its name: a symlink to nothing,
-        // on the way to it or in its place, is a list that cannot be read.
-        Err(Unreadable::Io(e)) if e.kind() == std::io::ErrorKind::NotFound && dangles(file) => {
-            return Err(Unreadable::Dangling.refusal(file));
-        }
-        Err(Unreadable::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Policy::default());
-        }
+        Err(Unreadable::Io(e)) => return listed_after(e, file, || dangles(file)),
         Err(unreadable) => return Err(unreadable.refusal(file)),
     };
     let listed: Vec<PathBuf> = contents
@@ -461,10 +486,89 @@ fn protected_paths(file: &Path) -> Result<Policy, String> {
         .map(PathBuf::from)
         .collect();
     let crate::WithoutRoot { kept, roots } = crate::without_root(listed);
-    Ok(Policy {
-        protected: crate::with_real_paths(kept),
+    Ok(Listed::Read(Policy {
+        protected: kept.into_iter().map(placed).collect(),
         roots,
-    })
+    }))
+}
+
+/// What the error `e`, met reading the list at `file`, means for a build.
+/// `dangles` says whether `file` is, or is reached through, a symlink to
+/// nothing: it is asked only when `e` is `NotFound`.
+///
+/// Only the errors that last until someone fixes the file make it ignored: a
+/// symlink to nothing, no permission, a directory, text that is not UTF-8, a
+/// link loop, a file on the way to it, or a socket in its place (`ENXIO`).
+/// Any other error, such as `EIO` or `EMFILE`, can pass, and refuses the
+/// build rather than run it with nothing protected.
+fn listed_after(
+    e: std::io::Error,
+    file: &Path,
+    dangles: impl FnOnce() -> bool,
+) -> Result<Listed, String> {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::NotFound if dangles() => return Ok(Listed::Ignored(Ignored::Dangling)),
+        ErrorKind::NotFound => return Ok(Listed::Read(Policy::default())),
+        ErrorKind::PermissionDenied
+        | ErrorKind::IsADirectory
+        | ErrorKind::NotADirectory
+        | ErrorKind::InvalidData => return Ok(Listed::Ignored(Ignored::Io(e))),
+        _ => {}
+    }
+    if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENXIO)) {
+        return Ok(Listed::Ignored(Ignored::Io(e)));
+    }
+    Err(Unreadable::Io(e).refusal(file))
+}
+
+/// Where the listed `path` is protected: where it really is
+/// ([`crate::real_path`]), so a secret behind a symlink is protected where
+/// a build would read it.
+///
+/// When there is no directory at the parent of that real path, for a reason
+/// that lasts ([`lacks_dir`]), such as a symlink into a missing directory,
+/// the path is placed where it is itself instead, if that is in a directory.
+/// Its target is then not protected until that directory exists, and
+/// [`check_parents`] does not refuse it. Otherwise it stays where it really
+/// is, which [`check_parents`] refuses: a lookup error that can pass, such as
+/// `EIO`, refuses the build.
+fn placed(path: PathBuf) -> PathBuf {
+    let Some(real) = crate::real_path(&path) else {
+        return path;
+    };
+    if !real.parent().is_some_and(lacks_dir) {
+        return real;
+    }
+    path.parent()
+        .zip(path.file_name())
+        .and_then(|(parent, name)| Some(crate::real_path(parent)?.join(name)))
+        .filter(|at| at.parent().is_some_and(Path::is_dir))
+        .unwrap_or(real)
+}
+
+/// Whether there is no directory at `dir` until someone changes the file
+/// system: `dir` is missing, is not a directory, is behind a file, or cannot
+/// be looked up (`EACCES`). Any other error, such as `EIO`, can pass, and is
+/// not taken as an answer.
+fn lacks_dir(dir: &Path) -> bool {
+    use std::io::ErrorKind;
+    match std::fs::metadata(dir) {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(e) => matches!(
+            e.kind(),
+            ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied
+        ),
+    }
+}
+
+/// The protected-path list, as found.
+#[derive(Debug)]
+enum Listed {
+    /// Read, or missing, which reads as empty.
+    Read(Policy),
+    /// There but unreadable: nothing is protected.
+    Ignored(Ignored),
 }
 
 /// The protected-path list, as read.
@@ -477,19 +581,73 @@ struct Policy {
     roots: Vec<PathBuf>,
 }
 
+/// Why a protected-path list that is there protects nothing.
+#[derive(Debug)]
+enum Ignored {
+    /// It is, or is reached through, a symlink to nothing.
+    Dangling,
+    /// Opening or reading it failed in a way that lasts ([`listed_after`]), as
+    /// for a file at `0600 root` read as the build user.
+    Io(std::io::Error),
+}
+
+impl Ignored {
+    /// What is wrong with the list at `file`.
+    fn what(&self, file: &Path) -> String {
+        let file = file.display();
+        match self {
+            Self::Dangling => format!("{file} is, or is reached through, a symlink to nothing"),
+            Self::Io(e) => format!("cannot read {file} ({e})"),
+        }
+    }
+
+    /// How to fix the list at `file`, as a clause that starts in lower case.
+    fn fix(&self, file: &Path) -> String {
+        let file = file.display();
+        let Self::Io(e) = self else {
+            return "repair or remove the symlink that leads nowhere".to_string();
+        };
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return format!(
+                "make {file}, and the directories above it, readable by the build user: it \
+                 lists paths, not secrets"
+            );
+        }
+        if e.kind() == std::io::ErrorKind::NotADirectory {
+            return format!("replace the file on the way to {file} with a directory");
+        }
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return format!("break the symlink loop at {file} or on the way to it");
+        }
+        format!("replace {file} with a regular file of UTF-8 text, or remove it")
+    }
+
+    /// The warning a build prints to its log: what is wrong, its effect and
+    /// the fix.
+    fn warning(&self, file: &Path) -> String {
+        format!(
+            "aurcache-sandbox: WARNING: {}, so builds can read every path and connect to \
+             every UNIX socket. To fix this, {}.",
+            self.what(file),
+            self.fix(file)
+        )
+    }
+}
+
 /// The most a protected-path list may hold: far more than any list of paths
 /// needs, and little enough to read whole.
 const MAX_POLICY_BYTES: u64 = 1 << 20;
 
+/// The device number of `/dev/null` on Linux, character device 1:3. Known by
+/// number, not by a link's text, so any path to it counts.
+const DEV_NULL: libc::dev_t = libc::makedev(1, 3);
+
 /// Why the protected-path list could not be read.
 enum Unreadable {
-    /// Something other than a regular file is in its place, such as a
-    /// directory, a FIFO or a device.
+    /// A FIFO or a device other than `/dev/null` is in its place.
     NotAFile,
     /// It holds more than [`MAX_POLICY_BYTES`].
     TooLarge,
-    /// It is a symlink to nothing, or is reached through one.
-    Dangling,
     /// Opening or reading it failed.
     Io(std::io::Error),
 }
@@ -507,23 +665,40 @@ impl Unreadable {
                 "{cannot} (larger than {MAX_POLICY_BYTES} bytes); {refusing}: \
                  list only the paths a build must never read"
             ),
-            Self::Dangling => format!(
-                "{cannot} (a symlink to nothing, in its place or on the way to it); \
-                 {refusing}: fix the symlink that leads nowhere"
-            ),
-            Self::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => format!(
-                "{cannot} ({e}); {refusing}: make it readable by the build user \
-                 (it lists paths, not secrets)"
-            ),
-            Self::Io(e) => format!("{cannot} ({e}); {refusing}"),
+            Self::Io(e) => {
+                format!("{cannot} ({e}); {refusing}: fix what the error names, then retry")
+            }
         }
     }
+}
+
+/// Check that an opened list with `metadata` can be read: a regular file no
+/// larger than [`MAX_POLICY_BYTES`], or `/dev/null`, which reads as empty.
+/// A directory fails as reading it would, with `EISDIR`.
+fn readable(metadata: &std::fs::Metadata) -> Result<(), Unreadable> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if metadata.is_dir() {
+        return Err(Unreadable::Io(std::io::Error::from_raw_os_error(
+            libc::EISDIR,
+        )));
+    }
+    let dev_null = metadata.file_type().is_char_device() && metadata.rdev() == DEV_NULL;
+    if !metadata.is_file() && !dev_null {
+        return Err(Unreadable::NotAFile);
+    }
+    if metadata.len() > MAX_POLICY_BYTES {
+        return Err(Unreadable::TooLarge);
+    }
+    Ok(())
 }
 
 /// Read the protected-path list whole, if it is a regular file.
 ///
 /// Opened without blocking and checked before reading: a FIFO in its place
 /// would block the build forever, and a device such as `/dev/zero` never ends.
+/// The size is checked before the text, and the read is bounded too, for a
+/// file that grows after the check.
 fn read_policy(file: &Path) -> Result<String, Unreadable> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -533,9 +708,7 @@ fn read_policy(file: &Path) -> Result<String, Unreadable> {
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(file)
         .map_err(Unreadable::Io)?;
-    if !opened.metadata().map_err(Unreadable::Io)?.is_file() {
-        return Err(Unreadable::NotAFile);
-    }
+    readable(&opened.metadata().map_err(Unreadable::Io)?)?;
     let mut contents = String::new();
     opened
         .take(MAX_POLICY_BYTES + 1)
@@ -655,6 +828,48 @@ mod tests {
         move |key| map.get(key).map(PathBuf::from)
     }
 
+    /// The list at `file`, which must be read.
+    fn read(file: &Path) -> Policy {
+        match protected_paths(file) {
+            Ok(Listed::Read(policy)) => policy,
+            other => panic!("{} not read: {other:?}", file.display()),
+        }
+    }
+
+    /// Why the list at `file`, which must be ignored, was.
+    fn ignored(file: &Path) -> Ignored {
+        match protected_paths(file) {
+            Ok(Listed::Ignored(ignored)) => ignored,
+            other => panic!("{} not ignored: {other:?}", file.display()),
+        }
+    }
+
+    /// A path set to mode `0000`, which gets its mode back when dropped, even
+    /// when an assertion fails first.
+    struct Locked {
+        path: PathBuf,
+        permissions: std::fs::Permissions,
+    }
+
+    impl Locked {
+        fn new(path: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let permissions = std::fs::metadata(path).unwrap().permissions();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            Self {
+                path: path.to_path_buf(),
+                permissions,
+            }
+        }
+    }
+
+    impl Drop for Locked {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, self.permissions.clone());
+        }
+    }
+
     fn args(list: &[&str]) -> impl Iterator<Item = OsString> {
         list.iter()
             .map(OsString::from)
@@ -734,11 +949,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("worker/agent")).unwrap();
         let agents = dir.join("worker/agent");
-        let policy = |paths: &[&str]| -> Result<Policy, String> {
-            Ok(Policy {
+        let policy = |paths: &[&str]| -> Result<Listed, String> {
+            Ok(Listed::Read(Policy {
                 protected: paths.iter().map(|path| dir.join(path)).collect(),
-                roots: Vec::new(),
-            })
+                ..Policy::default()
+            }))
         };
 
         for protecting in [
@@ -778,10 +993,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A list the build user cannot read refuses every build, which the
-    /// sandbox answers as a bad policy, whatever the kernel. A directory in
-    /// its place stands in for a list at `0600 root`, as root reads any file
-    /// whatever its mode.
+    /// A list the build user cannot read protects nothing, whatever the
+    /// kernel, and the answer says why. A directory in its place stands in
+    /// for a list at `0600 root`, as root reads any file whatever its mode.
     #[test]
     fn an_unreadable_policy_protects_no_agents() {
         let dir = std::env::temp_dir().join(format!(
@@ -794,10 +1008,21 @@ mod tests {
 
         let protected = protected_paths(&dir.join("list"));
         for kernel_can in [true, false] {
-            assert!(matches!(
-                agent_sockets(kernel_can, &protected, &dir.join("worker/agent")),
-                AgentSockets::BadPolicy(_)
-            ));
+            let sockets = agent_sockets(kernel_can, &protected, &dir.join("worker/agent"));
+            assert!(
+                matches!(sockets, AgentSockets::Ignored { .. }),
+                "{sockets:?}"
+            );
+            assert_eq!(
+                capability_line(&sockets),
+                format!(
+                    "{}: no policy (cannot read {PROTECTED_PATHS_FILE} ({}), so builds are not \
+                     kept from any path; replace {PROTECTED_PATHS_FILE} with a regular file of \
+                     UTF-8 text, or remove it)",
+                    crate::NO_RESOLVE_UNIX,
+                    std::io::Error::from_raw_os_error(libc::EISDIR)
+                )
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -881,6 +1106,13 @@ mod tests {
             (AgentSockets::KernelCannot, "kernel"),
             (AgentSockets::NothingProtected, "no policy"),
             (AgentSockets::OnlyRoot, "no policy"),
+            (
+                AgentSockets::Ignored {
+                    what: "why".into(),
+                    fix: "how".into(),
+                },
+                "no policy",
+            ),
             (AgentSockets::BadPolicy("typo".into()), "bad policy"),
             (
                 AgentSockets::AgentsUnprotected(PathBuf::from("/srv/agent")),
@@ -992,7 +1224,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            protected_paths(&file).unwrap().protected,
+            read(&file).protected,
             vec![
                 PathBuf::from("/var/lib/aurcache-worker/ssh"),
                 PathBuf::from("/etc/aurcache/identity"),
@@ -1019,7 +1251,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            protected_paths(&file).unwrap().protected,
+            read(&file).protected,
             vec![
                 PathBuf::from("/var/lib/aurcache-worker/ssh"),
                 PathBuf::from("/etc/aurcache/identity"),
@@ -1043,7 +1275,7 @@ mod tests {
         let file = dir.join("list");
         std::fs::write(&file, format!("{}\n", dir.join("secret/key").display())).unwrap();
 
-        let protected = protected_paths(&file).unwrap().protected;
+        let protected = read(&file).protected;
         assert_eq!(
             protected,
             vec![std::fs::canonicalize(stamped.join("key")).unwrap()]
@@ -1066,7 +1298,7 @@ mod tests {
         let file = dir.join("list");
         std::fs::write(&file, format!("{}\n", dir.join("alias/identity").display())).unwrap();
 
-        let protected = protected_paths(&file).unwrap().protected;
+        let protected = read(&file).protected;
         assert!(check_parents(&protected).is_ok(), "{protected:?}");
         assert_eq!(
             protected,
@@ -1081,8 +1313,8 @@ mod tests {
 
     /// A listed path that is a dangling link is protected where its target
     /// will be, not only at the link: the walk would grant the target's
-    /// directory, and the target with it once written. A link into a missing
-    /// directory is refused like a missing parent.
+    /// directory, and the target with it once written. A path through a link
+    /// into a missing directory is refused like one under a missing parent.
     #[test]
     fn a_dangling_symlink_is_protected_where_its_target_will_be() {
         let dir = std::env::temp_dir().join(format!(
@@ -1102,7 +1334,7 @@ mod tests {
         )
         .unwrap();
 
-        let protected = protected_paths(&file).unwrap().protected;
+        let protected = read(&file).protected;
         assert!(check_parents(&protected).is_ok(), "{protected:?}");
         assert_eq!(
             protected,
@@ -1118,13 +1350,13 @@ mod tests {
             format!("{}\n", dir.join("w/ssh/id_ed25519").display()),
         )
         .unwrap();
-        assert!(check_parents(&protected_paths(&file).unwrap().protected).is_err());
+        assert!(check_parents(&read(&file).protected).is_err());
 
         // A `..` after a missing part: `gone/..` is `w` once `gone` exists.
         std::fs::create_dir_all(dir.join("w/store")).unwrap();
         std::os::unix::fs::symlink("gone/../store/key", dir.join("w/k")).unwrap();
         std::fs::write(&file, format!("{}\n", dir.join("w/k").display())).unwrap();
-        let protected = protected_paths(&file).unwrap().protected;
+        let protected = read(&file).protected;
         assert!(check_parents(&protected).is_ok(), "{protected:?}");
         assert_eq!(
             protected,
@@ -1152,13 +1384,13 @@ mod tests {
         for listed in ["/", "//", "/.", "/usr/..", root.to_str().unwrap()] {
             std::fs::write(&file, format!("/etc/aurcache/identity\n{listed}\n")).unwrap();
             assert_eq!(
-                protected_paths(&file),
-                Ok(Policy {
+                read(&file),
+                Policy {
                     protected: crate::with_real_paths(vec![PathBuf::from(
                         "/etc/aurcache/identity"
                     )]),
                     roots: vec![PathBuf::from(listed)],
-                }),
+                },
                 "{listed}"
             );
         }
@@ -1170,18 +1402,43 @@ mod tests {
     #[test]
     fn a_missing_protected_list_protects_nothing() {
         assert_eq!(
-            protected_paths(Path::new("/nonexistent/aurcache/list")),
-            Ok(Policy::default())
+            read(Path::new("/nonexistent/aurcache/list")),
+            Policy::default()
         );
     }
 
-    /// A list that is there but cannot be read refuses the build rather than
-    /// protecting nothing: that is what a policy at `0600 root` looks like to
-    /// the build user. A directory in its place stands in for it, as root
-    /// reads any file whatever its mode. So does a symlink to nothing, in its
-    /// place or on the way to it (`/etc/aurcache -> /nowhere`).
+    /// A link to `/dev/null` masks the list: it reads as no list, with no
+    /// warning, and `--capabilities` answers as for a missing file.
     #[test]
-    fn an_unreadable_protected_list_refuses() {
+    fn a_list_linked_to_dev_null_is_no_list() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurcache-sandbox-test-dev-null-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("worker/agent")).unwrap();
+        let masked = dir.join("list");
+        std::os::unix::fs::symlink("/dev/null", &masked).unwrap();
+
+        assert_eq!(read(&masked), Policy::default());
+        let agents = dir.join("worker/agent");
+        let sockets = agent_sockets(true, &protected_paths(&masked), &agents);
+        assert!(
+            matches!(sockets, AgentSockets::NothingProtected),
+            "{sockets:?}"
+        );
+        for kernel_can in [true, false] {
+            let missing = agent_sockets(kernel_can, &protected_paths(&dir.join("none")), &agents);
+            let sockets = agent_sockets(kernel_can, &protected_paths(&masked), &agents);
+            assert_eq!(capability_line(&sockets), capability_line(&missing));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A list that is there but cannot be read protects nothing, as no list
+    /// does, and the warning in the build log says why and how to fix it.
+    #[test]
+    fn an_unreadable_protected_list_is_ignored() {
         let dir = std::env::temp_dir().join(format!(
             "aurcache-sandbox-test-unreadable-{}",
             std::process::id()
@@ -1189,32 +1446,184 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("list")).unwrap();
         std::fs::write(dir.join("file"), "").unwrap();
+        std::fs::write(dir.join("binary"), b"/srv/\xff\n").unwrap();
         std::os::unix::fs::symlink(dir.join("nothing"), dir.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(dir.join("loop-b"), dir.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink(dir.join("loop-a"), dir.join("loop-b")).unwrap();
+        let file = Path::new(PROTECTED_PATHS_FILE);
+        let effect = "so builds can read every path and connect to every UNIX socket. To fix \
+                      this,";
 
-        for unreadable in [
-            dir.join("list"),
-            dir.join("file/list"),
-            dir.join("dangling"),
-            dir.join("dangling/list"),
+        for path in [dir.join("dangling"), dir.join("dangling/list")] {
+            let dangling = ignored(&path);
+            assert!(matches!(dangling, Ignored::Dangling), "{dangling:?}");
+            assert_eq!(
+                dangling.warning(file),
+                format!(
+                    "aurcache-sandbox: WARNING: /etc/aurcache/sandbox-protected is, or is \
+                     reached through, a symlink to nothing, {effect} repair or remove the \
+                     symlink that leads nowhere."
+                )
+            );
+        }
+        for (path, kind) in [
+            (dir.join("list"), std::io::ErrorKind::IsADirectory),
+            (dir.join("binary"), std::io::ErrorKind::InvalidData),
+            (dir.join("file/list"), std::io::ErrorKind::NotADirectory),
         ] {
-            let refused = protected_paths(&unreadable).unwrap_err();
+            let io = ignored(&path);
+            assert!(matches!(&io, Ignored::Io(e) if e.kind() == kind), "{io:?}");
+        }
+        let looped = ignored(&dir.join("loop-a"));
+        assert!(
+            matches!(&looped, Ignored::Io(e) if e.raw_os_error() == Some(libc::ELOOP)),
+            "{looped:?}"
+        );
+        assert_eq!(
+            looped.fix(file),
+            "break the symlink loop at /etc/aurcache/sandbox-protected or on the way to it"
+        );
+        assert_eq!(
+            ignored(&dir.join("file/list")).fix(file),
+            "replace the file on the way to /etc/aurcache/sandbox-protected with a directory"
+        );
+        assert_eq!(
+            ignored(&dir.join("list")).warning(file),
+            format!(
+                "aurcache-sandbox: WARNING: cannot read /etc/aurcache/sandbox-protected ({}), \
+                 {effect} replace /etc/aurcache/sandbox-protected with a regular file of UTF-8 \
+                 text, or remove it.",
+                std::io::Error::from_raw_os_error(libc::EISDIR)
+            )
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Only the errors of a list that stays wrong make it ignored. Any other
+    /// can pass, and refuses the build with the error and what to do.
+    #[test]
+    fn an_error_that_can_pass_refuses() {
+        let file = Path::new(PROTECTED_PATHS_FILE);
+        let lasting = [
+            libc::EACCES,
+            libc::EPERM,
+            libc::EISDIR,
+            libc::ENOTDIR,
+            libc::ELOOP,
+            libc::ENXIO,
+        ]
+        .map(std::io::Error::from_raw_os_error);
+        let not_utf8 = std::io::Error::from(std::io::ErrorKind::InvalidData);
+        for error in lasting.into_iter().chain([not_utf8]) {
+            let what = error.to_string();
             assert!(
-                refused.contains(&unreadable.display().to_string()),
+                matches!(
+                    listed_after(error, file, || false),
+                    Ok(Listed::Ignored(Ignored::Io(_)))
+                ),
+                "{what}"
+            );
+        }
+        for errno in [libc::EIO, libc::ENOMEM, libc::EMFILE, libc::ENFILE] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            let refused = listed_after(error, file, || false).unwrap_err();
+            assert!(
+                refused.starts_with(&format!(
+                    "cannot read the protected-path list {PROTECTED_PATHS_FILE} ({})",
+                    std::io::Error::from_raw_os_error(errno)
+                )),
+                "{refused}"
+            );
+            assert!(
+                refused.ends_with("fix what the error names, then retry"),
                 "{refused}"
             );
         }
-        // A link to nothing is named as one, not as a missing file.
-        for dangling in [dir.join("dangling"), dir.join("dangling/list")] {
-            let refused = protected_paths(&dangling).unwrap_err();
-            assert!(refused.contains("a symlink to nothing"), "{refused}");
+        let missing = || std::io::Error::from_raw_os_error(libc::ENOENT);
+        assert!(matches!(
+            listed_after(missing(), file, || false),
+            Ok(Listed::Read(policy)) if policy == Policy::default()
+        ));
+        assert!(matches!(
+            listed_after(missing(), file, || true),
+            Ok(Listed::Ignored(Ignored::Dangling))
+        ));
+    }
+
+    /// A list at `0600 root`, read as the build user, protects nothing, and
+    /// the warning says to make it readable. Root reads any file whatever its
+    /// mode, so this proves nothing as root.
+    #[test]
+    fn a_list_the_user_cannot_read_is_ignored() {
+        let dir =
+            std::env::temp_dir().join(format!("aurcache-sandbox-test-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("list");
+        std::fs::write(&file, "/srv/secret\n").unwrap();
+        let locked = Locked::new(&file);
+
+        if std::fs::read(&file).is_ok() {
+            eprintln!("skipped: this user reads a file at mode 0000");
+        } else {
+            let unreadable = ignored(&file);
+            assert!(
+                matches!(&unreadable, Ignored::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+                "{unreadable:?}"
+            );
+            let warning = unreadable.warning(Path::new(PROTECTED_PATHS_FILE));
+            assert!(
+                warning.ends_with(
+                    "so builds can read every path and connect to every UNIX socket. To fix \
+                     this, make /etc/aurcache/sandbox-protected, and the directories above it, \
+                     readable by the build user: it lists paths, not secrets."
+                ),
+                "{warning}"
+            );
         }
+        drop(locked);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A list under a directory at mode `0000`, read as the build user,
+    /// protects nothing, and the warning says to make that directory
+    /// readable too. Root searches any directory, so this proves nothing as
+    /// root.
+    #[test]
+    fn a_list_under_a_directory_the_user_cannot_search_is_ignored() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurcache-sandbox-test-locked-list-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("list"), "/srv/secret\n").unwrap();
+        let unlock = Locked::new(&locked);
+
+        if locked.join("list").symlink_metadata().is_ok() {
+            eprintln!("skipped: this user searches a directory at mode 0000");
+        } else {
+            let unreadable = ignored(&locked.join("list"));
+            assert_eq!(
+                unreadable.warning(Path::new(PROTECTED_PATHS_FILE)),
+                format!(
+                    "aurcache-sandbox: WARNING: cannot read {PROTECTED_PATHS_FILE} ({}), so \
+                     builds can read every path and connect to every UNIX socket. To fix this, \
+                     make {PROTECTED_PATHS_FILE}, and the directories above it, readable by the \
+                     build user: it lists paths, not secrets.",
+                    std::io::Error::from_raw_os_error(libc::EACCES)
+                )
+            );
+        }
+        drop(unlock);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A FIFO in the list's place is refused without being read: reading one
     /// would block until something writes to it, so the build would hang.
-    /// So is a device, such as `/dev/zero` behind a link, which never ends,
-    /// and a file larger than any list of paths.
+    /// So is a device, such as `/dev/zero` behind a link, which never ends.
+    /// A socket cannot be opened (`ENXIO`), so it is ignored, as 0.6.0 did.
     #[test]
     fn a_protected_list_that_is_not_a_file_is_refused_unread() {
         let dir = std::env::temp_dir().join(format!(
@@ -1228,17 +1637,131 @@ mod tests {
         // SAFETY: `c_fifo` is a NUL-terminated path that outlives the call.
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
         std::os::unix::fs::symlink("/dev/zero", dir.join("zero")).unwrap();
-        std::fs::File::create(dir.join("large"))
-            .unwrap()
-            .set_len(MAX_POLICY_BYTES + 1)
-            .unwrap();
 
         for not_a_file in [fifo, dir.join("zero")] {
             let refused = protected_paths(&not_a_file).unwrap_err();
-            assert!(refused.contains("not a regular file"), "{refused}");
+            assert!(refused.contains("(not a regular file)"), "{refused}");
         }
-        let refused = protected_paths(&dir.join("large")).unwrap_err();
+
+        // A socket's path must fit in 108 bytes, so it gets a short name.
+        let socket = std::env::temp_dir().join(format!("as-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        match std::os::unix::net::UnixListener::bind(&socket) {
+            Ok(_listener) => {
+                let io = ignored(&socket);
+                assert!(
+                    matches!(&io, Ignored::Io(e) if e.raw_os_error() == Some(libc::ENXIO)),
+                    "{io:?}"
+                );
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                eprintln!("skipped the socket: cannot bind {} ({e})", socket.display());
+            }
+            Err(e) => panic!("cannot bind {}: {e}", socket.display()),
+        }
+        std::fs::remove_file(&socket).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A list of exactly [`MAX_POLICY_BYTES`] is read. One byte more is
+    /// refused as too large, even when that byte splits a character in two:
+    /// the size of the file is judged before its text.
+    #[test]
+    fn a_list_over_the_size_limit_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurcache-sandbox-test-too-large-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let limit = usize::try_from(MAX_POLICY_BYTES).unwrap();
+        let file = dir.join("list");
+
+        let mut at_limit = "#".repeat(limit - 1);
+        at_limit.push('\n');
+        std::fs::write(&file, &at_limit).unwrap();
+        assert_eq!(read(&file), Policy::default());
+
+        // `é` is two bytes: the limit falls between them.
+        let mut over = "#".repeat(limit - 1);
+        over.push_str("é\n");
+        std::fs::write(&file, &over).unwrap();
+        let refused = protected_paths(&file).unwrap_err();
         assert!(refused.contains("larger than"), "{refused}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A listed symlink into a directory that does not exist does not refuse
+    /// the build: it is protected where the link is, and its target is not
+    /// protected until that directory exists. A path reached through such a
+    /// link is still refused, as is one under a missing directory.
+    #[test]
+    fn a_listed_link_into_a_missing_directory_builds() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurcache-sandbox-test-link-to-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", dir.join("alias")).unwrap();
+        std::os::unix::fs::symlink("../gone/ssh", dir.join("real/ssh")).unwrap();
+        let file = dir.join("list");
+        let real = std::fs::canonicalize(&dir).unwrap();
+        let gone = real.join("gone");
+
+        for listed in ["real/ssh", "alias/ssh"] {
+            std::fs::write(&file, format!("{}\n", dir.join(listed).display())).unwrap();
+            let protected = read(&file).protected;
+            assert!(check_parents(&protected).is_ok(), "{protected:?}");
+            assert_eq!(protected, vec![real.join("real/ssh")], "{listed}");
+        }
+
+        std::fs::write(&file, format!("{}\n", dir.join("real/ssh/key").display())).unwrap();
+        assert!(check_parents(&read(&file).protected).is_err());
+
+        // Once the directory exists, the target is protected where it is.
+        std::fs::create_dir(&gone).unwrap();
+        std::fs::write(&file, format!("{}\n", dir.join("real/ssh").display())).unwrap();
+        assert_eq!(read(&file).protected, vec![gone.join("ssh")]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A listed symlink whose target's directory is a file builds, protected
+    /// where the link is. One whose target's directory fails to look up for
+    /// another reason, here `ENAMETOOLONG`, is refused, as an `EIO` would be:
+    /// such an error does not say that the directory is missing.
+    #[test]
+    fn a_listed_link_whose_directory_fails_to_look_up_refuses() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurcache-sandbox-test-link-lookup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), "").unwrap();
+        std::os::unix::fs::symlink("file/ssh", dir.join("through-file")).unwrap();
+        // A name longer than any file system takes (`NAME_MAX`, 255 bytes).
+        std::os::unix::fs::symlink(format!("{}/ssh", "x".repeat(300)), dir.join("too-long"))
+            .unwrap();
+        let file = dir.join("list");
+        let real = std::fs::canonicalize(&dir).unwrap();
+
+        std::fs::write(&file, format!("{}\n", dir.join("through-file").display())).unwrap();
+        let protected = read(&file).protected;
+        assert_eq!(protected, vec![real.join("through-file")]);
+        assert!(check_parents(&protected).is_ok(), "{protected:?}");
+
+        std::fs::write(&file, format!("{}\n", dir.join("too-long").display())).unwrap();
+        let protected = read(&file).protected;
+        let parent = real.join("x".repeat(300));
+        assert_eq!(protected, vec![parent.join("ssh")]);
+        let refused = check_parents(&protected).unwrap_err();
+        assert!(refused.contains(&parent.display().to_string()), "{refused}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

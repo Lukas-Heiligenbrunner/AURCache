@@ -164,9 +164,25 @@ Those two sites, and the worker's own `makepkg --printsrcinfo` that reads the
 dependencies a build installs, may read everything but the paths listed in
 `/etc/aurcache/sandbox-protected`, the worker's own secrets. The sandbox reads
 that file as the build user, so keep it readable by everyone: it lists paths,
-not secrets. A file that exists but cannot be read, such as one at `0600
-root`, anything but a regular file, or a symlink to nothing or a path reached
-through one, refuses every build. Only a missing file means "protect nothing".
+not secrets. A missing file means "protect nothing". So does a symlink to
+`/dev/null`, which masks the list. So does a list that the build user cannot
+read: a file at `0600 root`, a directory, a socket, a file that is not UTF-8,
+a symlink to nothing or a path reached through one, a symlink loop, or a path
+through a file. A FIFO, a device or a file larger than 1 MiB that the build
+user cannot open counts too. Then the build runs, and its log has a warning
+that says what to fix. Builds can then also connect to every UNIX socket, so
+the worker stops the agents of
+[named SSH keys](../workers/credentials.md#named-keys) when the next build
+starts.
+
+A FIFO or a device other than `/dev/null` that the build user can open refuses
+every build. So does a file larger than 1 MiB that it can open, or an entry
+under a directory that does not exist. Any other error, such as an I/O error
+or too many open files, refuses the build too: fix what the error names, then
+retry. An entry that is a symlink into a directory that does not exist, or
+that the build user cannot look up, is protected where the link is. Its target
+is not protected until that directory exists, and the build log has no warning
+about it. Create the directory before you put a secret there.
 An entry that is `/`, or a path that resolves to it, protects nothing: a build
 that can read nothing cannot run. The sandbox ignores it, and the build log
 shows a warning. Name the directories to protect instead. List one path per
