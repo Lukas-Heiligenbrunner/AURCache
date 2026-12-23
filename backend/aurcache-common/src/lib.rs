@@ -17,6 +17,8 @@ pub mod build_state;
 #[cfg(feature = "digest")]
 pub mod digest;
 pub mod docs;
+/// The warning for an environment variable whose value does not parse.
+pub mod env_warning;
 /// Filesystem helpers. Requires the `fs` feature: `std::fs` is meaningless in
 /// a browser, so wasm consumers leave it off.
 #[cfg(feature = "fs")]

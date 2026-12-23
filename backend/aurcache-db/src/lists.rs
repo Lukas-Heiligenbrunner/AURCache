@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The entries of a delimited string, trimmed, with empties dropped: an empty
 /// column is no entries, not one empty entry, and a stray space is not part of
@@ -72,10 +73,22 @@ impl FromStr for Platforms {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Ok(Self::new(split(value, ';').filter_map(|name| {
             name.parse()
-                .map_err(|e| tracing::warn!("ignoring a stored platform: {e}"))
+                .map_err(|_| tracing::warn!("{}", unknown_platform(name)))
                 .ok()
         })))
     }
+}
+
+/// The warning for a stored platform `name` that this server does not know.
+///
+/// The value does not say which package it is for, and nothing that reads it
+/// can show the platform, so the warning gives the fix that needs no name.
+fn unknown_platform(name: &str) -> String {
+    format!(
+        "A package is stored with the platform {name:?}, which a newer server wrote. This server \
+         does not know that platform, and does not build the package for it. To build for it, \
+         upgrade the server. If not, this warning is harmless."
+    )
 }
 
 /// A list of names stored joined by `$joiner` and split on `$delimiter`, in
@@ -186,10 +199,22 @@ impl FromStr for JsonList {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         Ok(Self(serde_json::from_str(value).unwrap_or_else(|e| {
-            tracing::warn!("ignoring an unreadable stored list: {e}");
+            tracing::warn!("{}", unreadable_list(value, &e));
             Vec::new()
         })))
     }
+}
+
+/// The warning for the stored [`JsonList`] `value`, which is not a JSON list
+/// because of `error`. The value does not say which package it is for, but
+/// the names in it usually do.
+fn unreadable_list(value: &str, error: &serde_json::Error) -> String {
+    format!(
+        "The stored split packages or provides of a package cannot be read: {error}. The value \
+         is {value:?}, and its names show the package. The server reads the list as empty \
+         until an update of the package writes it again. To write it now, update or rebuild \
+         the package."
+    )
 }
 
 /// `builds.vcs_sources`: what a build's VCS sources were at, a JSON object of
@@ -223,12 +248,29 @@ impl FromStr for VcsCommits {
     type Err = Infallible;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(Self(serde_json::from_str(value).unwrap_or_else(|e| {
-            tracing::warn!("ignoring unreadable recorded VCS commits: {e}");
+        Ok(Self(serde_json::from_str(value).unwrap_or_else(|_| {
+            // Every load of the build row reads the column, so only the first
+            // is a warning.
+            if UNREADABLE_COMMITS_SEEN.swap(true, Ordering::Relaxed) {
+                tracing::debug!("{UNREADABLE_COMMITS}");
+            } else {
+                tracing::warn!("{UNREADABLE_COMMITS}");
+            }
             BTreeMap::new()
         })))
     }
 }
+
+/// The warning for stored [`VcsCommits`] that are not a JSON object. It does
+/// not show the value, because a source URL can hold a token.
+const UNREADABLE_COMMITS: &str = "A build has stored VCS commits (builds.vcs_sources) that are \
+     not a JSON object of source URLs and commits. The server reads them as unknown. If it is \
+     the newest successful build of its package, the VCS check of the package compares against \
+     the commits that the check saw last, until the package builds again. If not, this is \
+     harmless. Nothing needs to be done. The server logs this again only at debug level.";
+
+/// Whether the server logged [`UNREADABLE_COMMITS`] as a warning already.
+static UNREADABLE_COMMITS_SEEN: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {
@@ -294,6 +336,25 @@ mod tests {
             "x86_64;sparc".parse::<Platforms>().unwrap(),
             Platforms::new([X86_64]),
             "an unknown name is dropped, not the row"
+        );
+    }
+
+    #[test]
+    fn a_stored_value_that_cannot_be_read_says_how_to_fix_it() {
+        assert_eq!(
+            unknown_platform("riscv64"),
+            "A package is stored with the platform \"riscv64\", which a newer server wrote. \
+             This server does not know that platform, and does not build the package for it. To \
+             build for it, upgrade the server. If not, this warning is harmless."
+        );
+        let list = r#"["foo-bin", "foo-doc""#;
+        let error = serde_json::from_str::<Vec<String>>(list).unwrap_err();
+        assert_eq!(
+            unreadable_list(list, &error),
+            "The stored split packages or provides of a package cannot be read: EOF while \
+             parsing a list at line 1 column 21. The value is \"[\\\"foo-bin\\\", \\\"foo-doc\\\"\", \
+             and its names show the package. The server reads the list as empty until an update \
+             of the package writes it again. To write it now, update or rebuild the package."
         );
     }
 }

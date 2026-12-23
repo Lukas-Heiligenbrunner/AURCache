@@ -48,9 +48,11 @@ const DEFAULT_SUFFIX: &str = "_DEFAULT";
 /// "the default is 200 GiB" and "the default reads `200G`" the same statement.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Builtin {
-    /// No value, where having none is meaningful -- an unlimited budget, an
-    /// affinity list that reserves nothing.
+    /// No value, where having none is meaningful -- an affinity list that
+    /// reserves nothing, a cache that takes its share of the disk.
     Unset,
+    /// No value, which is no limit: a budget that bounds nothing.
+    Unlimited,
     Size(u64),
     Duration(Duration),
     Integer(i64),
@@ -62,7 +64,7 @@ impl Builtin {
     #[must_use]
     pub fn as_written(&self) -> Option<String> {
         match self {
-            Self::Unset => None,
+            Self::Unset | Self::Unlimited => None,
             Self::Size(bytes) => Some(format_size(*bytes)),
             Self::Duration(duration) => Some(format_duration(duration.as_secs())),
             Self::Integer(value) => Some(value.to_string()),
@@ -366,7 +368,7 @@ fn resolve(spec: SettingSpec) -> Entry {
         ),
     ];
 
-    let mut rejected: Option<String> = None;
+    let mut refused: Vec<Refused<'_>> = Vec::new();
     let mut chosen: Option<(String, EffectiveSource)> = None;
     for (raw, source, var) in candidates {
         let Some(raw) = raw else { continue };
@@ -378,12 +380,7 @@ fn resolve(spec: SettingSpec) -> Entry {
                 chosen = Some((trimmed.to_string(), source));
                 break;
             }
-            Err(why) => {
-                tracing::warn!("ignoring {var}={raw:?} ({why})");
-                // The first refusal is the one an operator meant most, so it is
-                // the one reported.
-                rejected.get_or_insert_with(|| format!("{var} ignored: {why}"));
-            }
+            Err(why) => refused.push(Refused { var, why }),
         }
     }
 
@@ -403,6 +400,17 @@ fn resolve(spec: SettingSpec) -> Entry {
         || (spec.default.as_written(), EffectiveSource::Default),
         |(value, source)| (Some(value), source),
     );
+    if !refused.is_empty() {
+        let used = in_use(value.as_deref(), source, &default_var, spec.default);
+        for refusal in &refused {
+            tracing::warn!("{}", refusal.warning(spec.key, &used));
+        }
+    }
+    // The first refusal is the one an operator meant most, so it is the one
+    // reported.
+    let rejected = refused
+        .first()
+        .map(|Refused { var, why }| format!("{var} ignored: {why}"));
 
     // A pin that shadows a default is almost always a half-finished handover,
     // so it is worth saying out loud even though the pin is doing exactly what
@@ -428,6 +436,45 @@ fn resolve(spec: SettingSpec) -> Entry {
         from_env: resolved,
         pin: pin_value,
         fallback,
+    }
+}
+
+/// A variable of a setting whose value the worker refuses.
+struct Refused<'a> {
+    var: &'a str,
+    /// Why, naming the value, from [`ValueKind::validate`].
+    ///
+    /// [`ValueKind::validate`]: aurcache_common::worker_config::ValueKind::validate
+    why: String,
+}
+
+impl Refused<'_> {
+    /// The warning for this refusal, for the setting `key`, when the worker
+    /// uses `used` without a value from the server.
+    fn warning(&self, key: &str, used: &str) -> String {
+        let Self { var, why } = self;
+        format!(
+            "{var} is ignored: {why}. Unless the server sets {key}, the worker uses {used}. Set \
+             {var} to a valid value, or unset it."
+        )
+    }
+}
+
+/// The value that a setting resolved to without the server, as a warning
+/// names it: `value` from `source`, where `default_var` is the setting's
+/// `_DEFAULT` variable and `builtin` its built-in default.
+fn in_use(
+    value: Option<&str>,
+    source: EffectiveSource,
+    default_var: &str,
+    builtin: Builtin,
+) -> String {
+    match (source, value) {
+        (EffectiveSource::EnvDefault, Some(value)) => format!("{default_var}, {value}"),
+        (EffectiveSource::Default, Some(value)) => format!("the built-in default, {value}"),
+        (_, Some(value)) => value.to_string(),
+        (_, None) if builtin == Builtin::Unlimited => "no limit".to_string(),
+        (_, None) => "no value".to_string(),
     }
 }
 
@@ -734,6 +781,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_refused_value_says_what_stands_and_how_to_fix_it() {
+        let refused = Refused {
+            var: "WORKER_CONCURRENCY",
+            why: "\"eight\" is not a whole number".to_string(),
+        };
+        let default_var = "WORKER_CONCURRENCY_DEFAULT";
+        assert_eq!(
+            refused.warning(
+                "concurrency",
+                &in_use(
+                    Some("8"),
+                    EffectiveSource::EnvDefault,
+                    default_var,
+                    Builtin::Integer(1)
+                )
+            ),
+            "WORKER_CONCURRENCY is ignored: \"eight\" is not a whole number. Unless the server \
+             sets concurrency, the worker uses WORKER_CONCURRENCY_DEFAULT, 8. Set \
+             WORKER_CONCURRENCY to a valid value, or unset it."
+        );
+        assert_eq!(
+            in_use(
+                Some("1"),
+                EffectiveSource::Default,
+                default_var,
+                Builtin::Integer(1)
+            ),
+            "the built-in default, 1"
+        );
+        assert_eq!(
+            in_use(None, EffectiveSource::Default, default_var, Builtin::Unset),
+            "no value"
+        );
+        assert_eq!(
+            in_use(
+                None,
+                EffectiveSource::Default,
+                default_var,
+                Builtin::Unlimited
+            ),
+            "no limit"
+        );
+    }
+
     /// An unset default stays unset rather than becoming an empty string: for a
     /// budget or a limit, "nothing configured" means unlimited and is a
     /// different answer from zero.
@@ -742,7 +834,7 @@ mod tests {
         let entry = resolved(spec(
             "AURCACHE_TEST_UNLIMITED",
             ValueKind::Size,
-            Builtin::Unset,
+            Builtin::Unlimited,
         ));
         assert_eq!(entry.current.value, None);
         assert_eq!(entry.fallback, None);

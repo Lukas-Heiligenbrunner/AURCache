@@ -8,7 +8,8 @@
 //! this (see `aurcache_worker::config::Config`).
 
 use crate::settings::{SettingSpec, WorkerSettings, keys, protocol_settings};
-use aurcache_common::units::parse_duration;
+use aurcache_common::env_warning::{Reader, Unparsed};
+use aurcache_common::units::{describe_duration, parse_duration};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -149,44 +150,30 @@ pub fn env_opt(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// Read and parse an environment variable, treating blank values as unset.
+/// A duration from the environment variable `key`, as [`parse_duration`]
+/// reads one; `default` when it is unset.
 ///
-/// A value that is set but does not parse is reported and then treated as
-/// unset, so the caller's default applies. Falling back is still right -- a
-/// typo should not keep a worker from starting -- but doing it silently is
-/// not: `WORKER_BUILDDIR_MAX_BYTES=450G` used to mean the 200 GiB default
-/// with nothing to say so.
+/// A value that does not parse is the default too, with a warning: a typo
+/// should not keep a worker from starting, nor go unnoticed.
 #[must_use]
-pub fn env_parse<T>(key: &str) -> Option<T>
-where
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    let raw = env_opt(key)?;
-    match raw.trim().parse() {
-        Ok(value) => Some(value),
-        Err(e) => {
-            tracing::warn!("ignoring {key}={raw:?} ({e}); using the default");
-            None
-        }
-    }
-}
-
-/// Read a duration from the environment, as [`parse_duration`] reads one.
-///
-/// Like [`env_parse`], a value that does not parse is reported and treated as
-/// unset.
-#[must_use]
-pub fn env_duration(key: &str) -> Option<Duration> {
-    let raw = env_opt(key)?;
-    let seconds = parse_duration(&raw);
-    if seconds.is_none() {
-        tracing::warn!(
-            "ignoring {key}={raw:?} (expected seconds, or a duration such as 90s, 15m, 3h, \
-             1h30m or 30d); using the default"
-        );
-    }
-    seconds.map(Duration::from_secs)
+pub fn env_duration(key: &str, default: Duration) -> Duration {
+    let Some(raw) = env_opt(key) else {
+        return default;
+    };
+    parse_duration(&raw).map_or_else(
+        || {
+            let warning = Unparsed {
+                reader: Reader::Worker,
+                var: key,
+                value: &raw,
+                expected: "expected seconds, or a duration such as 90s, 15m, 3h, 1h30m or 30d",
+                default: &describe_duration(default.as_secs()),
+            };
+            tracing::warn!("{warning}");
+            default
+        },
+        Duration::from_secs,
+    )
 }
 
 /// Split a comma- or space-separated list (arches, pkgbases), dropping blanks.
@@ -321,14 +308,24 @@ fn local_mirrorlist() -> Option<String> {
     match std::fs::read_to_string(&path) {
         Ok(content) if !content.trim().is_empty() => Some(content),
         Ok(_) => {
-            tracing::warn!("WORKER_MIRRORLIST_FILE {path} is empty; using the server's mirrorlist");
+            tracing::warn!("{}", unusable_mirrorlist(&path, "which is empty"));
             None
         }
         Err(e) => {
-            tracing::warn!("WORKER_MIRRORLIST_FILE {path} unreadable ({e}); using the server's");
+            let problem = format!("which cannot be read: {e}");
+            tracing::warn!("{}", unusable_mirrorlist(&path, &problem));
             None
         }
     }
+}
+
+/// The warning for the mirrorlist file at `path`, which the worker cannot use
+/// because of `problem`.
+fn unusable_mirrorlist(path: &str, problem: &str) -> String {
+    format!(
+        "WORKER_MIRRORLIST_FILE names {path}, {problem}. The worker uses the server's \
+         mirrorlist. Make the file a readable mirrorlist, or unset WORKER_MIRRORLIST_FILE."
+    )
 }
 
 #[cfg(test)]
@@ -349,5 +346,15 @@ mod tests {
         assert_eq!(pacman_arch("armv8l"), "armv7h");
         assert_eq!(pacman_arch("aarch64"), "aarch64");
         assert_eq!(pacman_arch("x86_64"), "x86_64");
+    }
+
+    #[test]
+    fn an_unusable_mirrorlist_says_how_to_fix_it() {
+        assert_eq!(
+            unusable_mirrorlist("/etc/mirrors", "which is empty"),
+            "WORKER_MIRRORLIST_FILE names /etc/mirrors, which is empty. The worker uses the \
+             server's mirrorlist. Make the file a readable mirrorlist, or unset \
+             WORKER_MIRRORLIST_FILE."
+        );
     }
 }

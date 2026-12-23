@@ -9,7 +9,7 @@ mod parser;
 
 pub use parser::{ByteSize, ParseSetting, Seconds, SshKeyName};
 
-use crate::env_warning;
+use aurcache_common::env_warning::{self, Reader};
 use aurcache_common::server_env::Var;
 use aurcache_common::settings::{
     ApplicationSettings, Scope, Setting, SettingSource, SettingsEntry, SettingsMeta,
@@ -299,7 +299,8 @@ impl fmt::Display for Unparsed<'_> {
                 f,
                 "{}",
                 env_warning::Unparsed {
-                    var,
+                    reader: Reader::Server,
+                    var: var.name(),
                     value,
                     expected,
                     default,

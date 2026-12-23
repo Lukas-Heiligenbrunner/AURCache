@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 use crate::build::{Access, BindMount};
-use crate::config::Config;
+use crate::config::{Config, DroppedEntry};
 
 /// Directory the staged `known_hosts` lives in.
 ///
@@ -154,13 +154,12 @@ pub fn read_known_hosts(path: &Path) -> Result<KnownHostsFile> {
                 ),
             }))
         }
-        Err(e) => Err(e).with_context(|| {
-            format!(
-                "WORKER_SSH_KNOWN_HOSTS names {}, which cannot be read; refusing to \
-                 build without the host keys it pins",
-                path.display()
-            )
-        }),
+        Err(e) => Err(anyhow::anyhow!(
+            "WORKER_SSH_KNOWN_HOSTS names {}, which the worker cannot read: {e}. The worker \
+             refuses to build with an SSH key without the host keys that the file pins. Make the \
+             file readable to the worker, or set WORKER_SSH_KNOWN_HOSTS to a file that it can read",
+            path.display()
+        )),
     }
 }
 
@@ -212,7 +211,8 @@ pub async fn ensure(source: &KeySource) -> Result<Option<String>> {
         KeySource::Provided(_) => {
             if !path.exists() {
                 anyhow::bail!(
-                    "WORKER_GIT_SSH_KEY points at {}, which does not exist",
+                    "WORKER_GIT_SSH_KEY points at {}, which does not exist. Put the key there, \
+                     or unset WORKER_GIT_SSH_KEY so that the worker generates one",
                     path.display()
                 );
             }
@@ -234,16 +234,31 @@ pub async fn ensure(source: &KeySource) -> Result<Option<String>> {
 /// crate drives `devtools`.
 async fn generate(path: &Path) -> Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("creating key dir {}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| {
+            anyhow::anyhow!(
+                "The worker cannot make the directory {dir} for its SSH key: {e}. Make {dir} \
+                 writable to the worker, or set WORKER_GIT_SSH_KEY to a key of your own",
+                dir = dir.display()
+            )
+        })?;
     }
     let status = Command::new("ssh-keygen")
         .args(["-t", "ed25519", "-N", "", "-C", "aurcache-worker", "-f"])
         .arg(path)
         .status()
         .await
-        .context("running ssh-keygen (is openssh installed?)")?;
-    anyhow::ensure!(status.success(), "ssh-keygen failed with {status}");
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "The worker cannot run ssh-keygen to make its SSH key: {e}. Install OpenSSH \
+                 where the worker runs, or set WORKER_GIT_SSH_KEY to a key of your own"
+            )
+        })?;
+    anyhow::ensure!(
+        status.success(),
+        "ssh-keygen did not make the SSH key {} ({status}). Make its directory writable to the \
+         worker, or set WORKER_GIT_SSH_KEY to a key of your own",
+        path.display()
+    );
     Ok(())
 }
 
@@ -339,9 +354,12 @@ pub fn parse_bind_mounts(raw: &str) -> Vec<BindMount> {
                     !host.is_empty() && !chroot.is_empty() && !chroot.contains(':')
                 });
             if pair.is_none() {
-                tracing::warn!(
-                    "ignoring WORKER_BIND_MOUNTS entry {entry:?} (expected host:chroot)"
-                );
+                let warning = DroppedEntry {
+                    var: "WORKER_BIND_MOUNTS",
+                    entry,
+                    problem: "expected host:chroot",
+                };
+                tracing::warn!("{warning}");
             }
             pair.map(|(host, chroot)| BindMount {
                 host: PathBuf::from(host),
@@ -360,6 +378,9 @@ pub struct NamedKey {
     pub path: PathBuf,
 }
 
+/// The variable that names the keys other than the default one.
+const NAMED_KEYS_VAR: &str = "WORKER_GIT_SSH_KEYS";
+
 /// Parse `WORKER_GIT_SSH_KEYS` (`name:path,name:path`).
 ///
 /// An entry is dropped, and reported, when its name is not a key name (see
@@ -377,20 +398,33 @@ pub fn parse_named_keys(raw: &str) -> Vec<NamedKey> {
             .map(|(name, path)| (name.trim(), path.trim()))
             .filter(|(_, path)| !path.is_empty())
         else {
-            tracing::warn!("ignoring WORKER_GIT_SSH_KEYS entry {entry:?} (expected name:path)");
+            let warning = DroppedEntry {
+                var: NAMED_KEYS_VAR,
+                entry,
+                problem: "expected name:path",
+            };
+            tracing::warn!("{warning}");
             continue;
         };
         let refusal = if let Err(e) = aurcache_common::ssh_key::validate_name(name) {
             Some(e)
         } else if name == aurcache_common::ssh_key::DEFAULT {
-            Some("`default` is the key WORKER_GIT_SSH_KEY names, or the generated one".to_string())
+            Some(
+                "`default` is the key that WORKER_GIT_SSH_KEY names, or the generated one"
+                    .to_string(),
+            )
         } else if keys.iter().any(|key| key.name == name) {
             Some(format!("an earlier entry names {name:?} already"))
         } else {
             None
         };
-        if let Some(why) = refusal {
-            tracing::warn!("ignoring WORKER_GIT_SSH_KEYS entry {entry:?}: {why}");
+        if let Some(problem) = refusal {
+            let warning = DroppedEntry {
+                var: NAMED_KEYS_VAR,
+                entry,
+                problem: &problem,
+            };
+            tracing::warn!("{warning}");
             continue;
         }
         keys.push(NamedKey {
@@ -399,6 +433,40 @@ pub fn parse_named_keys(raw: &str) -> Vec<NamedKey> {
         });
     }
     keys
+}
+
+/// The warning for the key `name`, which `WORKER_GIT_SSH_KEYS` names at
+/// `path`, where there is no file.
+#[must_use]
+pub fn missing_named_key(name: &str, path: &Path) -> String {
+    let path = path.display();
+    format!(
+        "SSH key {name:?}: {path} does not exist, so a build whose package names the key goes \
+         ahead without it. Put the key at {path}, or remove its entry from {NAMED_KEYS_VAR}."
+    )
+}
+
+/// The warning for the key `name`, from the file `path`, whose agent did not
+/// start because of `error`. `socket_dir` is where the build user makes the
+/// agent's socket.
+#[must_use]
+pub fn unstarted_agent(
+    name: &str,
+    path: &Path,
+    error: &anyhow::Error,
+    build_user: &str,
+    socket_dir: &Path,
+) -> String {
+    let file = path.display();
+    let quoted = aurcache_common::shell::quote_argument(&path.to_string_lossy());
+    format!(
+        "The worker cannot start an ssh-agent for the SSH key {name:?} ({file}): {error:#}. A \
+         build that is offered the key goes ahead without it. To use the key, check that OpenSSH \
+         is installed and that the worker can read {file}. Check also that the build user \
+         {build_user} can make a socket in {socket_dir}. If the key has a passphrase, remove it \
+         with `ssh-keygen -p -N '' -f {quoted}`. Then restart the worker.",
+        socket_dir = socket_dir.display()
+    )
 }
 
 /// The users a key's file is judged for: the worker, which reads it into the
@@ -590,6 +658,37 @@ mod tests {
             name: name.to_string(),
             path: PathBuf::from(path),
         }
+    }
+
+    #[test]
+    fn an_agent_that_does_not_start_says_how_to_fix_it() {
+        let error =
+            anyhow::anyhow!("Permission denied (os error 13)").context("reading /keys/my key");
+        assert_eq!(
+            unstarted_agent(
+                "gitlab",
+                Path::new("/keys/my key"),
+                &error,
+                "aurbuild",
+                Path::new("/var/lib/aurcache-worker/agent/gitlab"),
+            ),
+            "The worker cannot start an ssh-agent for the SSH key \"gitlab\" (/keys/my key): \
+             reading /keys/my key: Permission denied (os error 13). A build that is offered the \
+             key goes ahead without it. To use the key, check that OpenSSH is installed and that \
+             the worker can read /keys/my key. Check also that the build user aurbuild can make a \
+             socket in /var/lib/aurcache-worker/agent/gitlab. If the key has a passphrase, \
+             remove it with `ssh-keygen -p -N '' -f '/keys/my key'`. Then restart the worker."
+        );
+    }
+
+    #[test]
+    fn a_missing_named_key_says_how_to_fix_it() {
+        assert_eq!(
+            missing_named_key("gitlab", Path::new("/keys/gitlab")),
+            "SSH key \"gitlab\": /keys/gitlab does not exist, so a build whose package names the \
+             key goes ahead without it. Put the key at /keys/gitlab, or remove its entry from \
+             WORKER_GIT_SSH_KEYS."
+        );
     }
 
     #[test]
@@ -1075,7 +1174,7 @@ mod tests {
             message.contains(&unreadable.display().to_string()),
             "{message}"
         );
-        assert!(message.contains("refusing to build"), "{message}");
+        assert!(message.contains("refuses to build"), "{message}");
         assert!(!dest.join(KNOWN_HOSTS_FILE).exists());
     }
 

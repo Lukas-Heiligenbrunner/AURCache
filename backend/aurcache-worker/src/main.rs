@@ -77,9 +77,9 @@ async fn main() -> Result<()> {
 }
 
 /// What becomes of builds on a worker that holds no SSH key, for the startup
-/// lines that say it has none.
+/// line that says it has none.
 const WITHOUT_KEY: &str =
-    "builds go ahead without an SSH key, and a source that needs one fails at its fetch";
+    "Builds go ahead without an SSH key, and a source that needs one fails at its fetch.";
 
 /// Prepare the SSH key used for authenticated sources and log its public half,
 /// and warn when the `known_hosts` configured for it is missing or cannot be
@@ -104,7 +104,7 @@ async fn announce_build_credential(cfg: &Config) {
             );
         }
         Ok(None) => tracing::info!("Using configured build SSH key {}", source.path().display()),
-        Err(e) => tracing::warn!("No build SSH key available ({e:#}); {WITHOUT_KEY}"),
+        Err(e) => tracing::warn!("No build SSH key is available. {WITHOUT_KEY} {e:#}."),
     }
     let Some(path) = &cfg.ssh_known_hosts else {
         return;
@@ -112,7 +112,7 @@ async fn announce_build_credential(cfg: &Config) {
     match credentials::read_known_hosts(path) {
         Ok(credentials::KnownHostsFile::Found(_)) => {}
         Ok(credentials::KnownHostsFile::Missing(missing)) => tracing::warn!("{}", missing.warning),
-        Err(e) => tracing::warn!("{e:#}"),
+        Err(e) => tracing::warn!("{e:#}."),
     }
 }
 
@@ -213,18 +213,14 @@ async fn start_agent(
         }
         Ok(None) if name == aurcache_common::ssh_key::DEFAULT => None,
         Ok(None) => {
-            tracing::warn!(
-                "SSH key {name:?}: {} does not exist; a build whose package names it goes \
-                 ahead without it",
-                path.display()
-            );
+            tracing::warn!("{}", credentials::missing_named_key(name, path));
             None
         }
         Err(e) => {
-            tracing::warn!(
-                "Could not start the ssh-agent for SSH key {name:?} ({e:#}); a build offered \
-                 it goes ahead without an SSH key"
-            );
+            let socket_dir = agent::key_dir(&core.data_dir, name);
+            let warning =
+                credentials::unstarted_agent(name, path, &e, &cfg.build_user, &socket_dir);
+            tracing::warn!("{warning}");
             None
         }
     }
