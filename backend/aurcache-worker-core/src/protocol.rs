@@ -205,6 +205,7 @@ mod tests {
             timeout_secs,
             expected_version: "1-1".into(),
             ssh_key: None,
+            local_network: None,
         }
     }
 

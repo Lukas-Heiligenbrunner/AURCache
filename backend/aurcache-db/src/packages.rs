@@ -6,7 +6,7 @@ use sea_orm::entity::prelude::*;
 
 /// Re-exported from `aurcache-common`, where they live so the API and a
 /// frontend can share them. They are still this entity's column types.
-pub use aurcache_common::source::{GitSourceSpec, SourceData};
+pub use aurcache_common::source::{GitSourceSpec, SourceData, SourceHost};
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
 #[sea_orm(table_name = "packages")]
@@ -57,6 +57,11 @@ pub struct Model {
     /// dependency-only package. The orphan sweep deletes it once that has
     /// lasted the grace period; needing it again clears it.
     pub orphaned_at: Option<i64>,
+    /// For a package from git: whether its repository is on the local
+    /// network, as the server resolved its host. Decided again at each
+    /// version check, and cleared whenever `source_data` changes; `None`
+    /// until decided, and for any other source.
+    pub source_host: Option<SourceHost>,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

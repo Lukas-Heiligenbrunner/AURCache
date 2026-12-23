@@ -17,7 +17,9 @@
 //!    build's `pacman.conf`, `WORKER_BUILD_ALLOW`): accepted;
 //! 4. local destinations ([`local`]: fixed ranges and the worker's links),
 //!    every address of the worker host, and every address of the server's
-//!    hosts: refused, except a listener of the same build;
+//!    hosts: refused, except a listener of the same build. A build that may
+//!    reach the local network is refused only loopback and the worker
+//!    protocol's endpoints there;
 //! 5. everything else: accepted.
 //!
 //! Names are resolved, and the host's links read, as each build starts. The
@@ -59,6 +61,7 @@ mod local;
 pub use fallback::{Cause, FIX_LINK, MODE_ENV, Mode, RETRY_EVERY, UnknownMode};
 
 use anyhow::{Context, Result};
+use aurcache_common::worker::LocalNetwork;
 use aurcache_worker_core::repo::Endpoint;
 use ipnet::IpNet;
 use std::collections::BTreeSet;
@@ -68,6 +71,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cgroup::{BuildCgroup, CgroupName, Hierarchy};
@@ -178,6 +182,14 @@ impl Family {
             Self::V6 => "local6",
         }
     }
+
+    /// Its loopback range.
+    const fn loopback(self) -> &'static str {
+        match self {
+            Self::V4 => "127.0.0.0/8",
+            Self::V6 => "::1",
+        }
+    }
 }
 
 /// `a, b, c`, for an nftables set.
@@ -202,6 +214,12 @@ pub struct Policy {
     pub resolvers: Vec<IpAddr>,
     /// The allowlist.
     pub allowed: Vec<SocketAddr>,
+    /// The endpoints that the worker dials for the worker protocol: every
+    /// address of its host, at its port.
+    pub protocol: Vec<SocketAddr>,
+    /// Whether the build may reach the local network: every destination but
+    /// loopback and the worker protocol.
+    pub local_network: LocalNetwork,
 }
 
 /// The table, made afresh: the baseline every build gets, on the builds'
@@ -315,6 +333,8 @@ struct FamilyPolicy {
     resolvers: Vec<String>,
     /// `address . port`.
     allowed: Vec<String>,
+    /// `address . port`.
+    protocol: Vec<String>,
 }
 
 impl FamilyPolicy {
@@ -330,6 +350,7 @@ impl FamilyPolicy {
                 .into_iter()
                 .collect(),
             allowed: pairs(&policy.allowed, family),
+            protocol: pairs(&policy.protocol, family),
         }
     }
 }
@@ -386,7 +407,8 @@ pub fn build_script(table: &Table, build_id: i32, cgroup: &CgroupName, policy: &
     // port that Docker publishes on the host is rewritten to the container's
     // address.
     let _ = writeln!(s, "add chain inet {table} {}", n.chain);
-    for view in Family::ALL.map(|family| FamilyPolicy::of(policy, family)) {
+    let views = Family::ALL.map(|family| FamilyPolicy::of(policy, family));
+    for view in &views {
         let ip = view.family.keyword();
         if !view.resolvers.is_empty() {
             rule(
@@ -408,6 +430,41 @@ pub fn build_script(table: &Table, build_id: i32, cgroup: &CgroupName, policy: &
                      {{ {} }} accept",
                     view.allowed.join(", ")
                 ),
+            );
+        }
+    }
+    // With the local network, the worker host's addresses are reached like
+    // any other address, so these go before the rule that marks them for the
+    // input hook. A build never needs the worker protocol, whose registration
+    // takes no client certificate. The allowlist comes first, so a worker
+    // protocol on the repository's `address:port` stays reachable with it.
+    // The worker protocol and loopback are matched before NAT and after it:
+    // this chain runs after the output hook's DNAT, so `daddr` is the
+    // translated destination.
+    if policy.local_network == LocalNetwork::Reachable {
+        for view in &views {
+            let ip = view.family.keyword();
+            if !view.protocol.is_empty() {
+                let endpoints = view.protocol.join(", ");
+                for destination in [
+                    format!("ct original {ip} daddr . ct original proto-dst"),
+                    format!("{ip} daddr . th dport"),
+                ] {
+                    rule(
+                        &mut s,
+                        &n.chain,
+                        &format!(
+                            "meta l4proto {{ tcp, udp }} {destination} {{ {endpoints} }} goto {}",
+                            n.refuse
+                        ),
+                    );
+                }
+            }
+            let loopback = view.family.loopback();
+            rule(
+                &mut s,
+                &n.chain,
+                &format!("ct original {ip} daddr != {loopback} {ip} daddr != {loopback} accept"),
             );
         }
     }
@@ -484,6 +541,18 @@ pub struct Refusal {
     /// `tcp` or `udp`.
     pub protocol: String,
     pub port: u16,
+    /// Whether it is an endpoint of the worker protocol, which no build
+    /// reaches.
+    pub is_worker_protocol: bool,
+}
+
+impl Refusal {
+    /// Whether it was to loopback, which only the build's own listeners may
+    /// use, local network or not.
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        self.addr.is_loopback()
+    }
 }
 
 impl std::fmt::Display for Refusal {
@@ -498,9 +567,10 @@ impl std::fmt::Display for Refusal {
 }
 
 /// Find one build's rules, chains, sets and refusals in its table's listing,
-/// `nft -j -a list table inet <table>`.
+/// `nft -j -a list table inet <table>`. `protocol` holds the worker
+/// protocol's endpoints, which its refusals are told apart by.
 #[must_use]
-pub fn installed(listing: &serde_json::Value, build_id: i32) -> Installed {
+pub fn installed(listing: &serde_json::Value, build_id: i32, protocol: &[SocketAddr]) -> Installed {
     let n = Names::of(build_id);
     let mut found = Installed::default();
     let items = listing
@@ -537,7 +607,9 @@ pub fn installed(listing: &serde_json::Value, build_id: i32) -> Installed {
                 .and_then(serde_json::Value::as_array)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            found.refused.extend(elems.iter().filter_map(refusal));
+            found
+                .refused
+                .extend(elems.iter().filter_map(|elem| refusal(elem, protocol)));
         }
     }
     // The build's own chain refers to the other, so it goes first.
@@ -547,19 +619,23 @@ pub fn installed(listing: &serde_json::Value, build_id: i32) -> Installed {
 }
 
 /// One element of a refusal set: `{"concat": [addr, proto, port]}`, bare or
-/// wrapped in `{"elem": {"val": ...}}`.
-fn refusal(elem: &serde_json::Value) -> Option<Refusal> {
+/// wrapped in `{"elem": {"val": ...}}`. `protocol` holds the worker
+/// protocol's endpoints.
+fn refusal(elem: &serde_json::Value, protocol: &[SocketAddr]) -> Option<Refusal> {
     let concat = elem
         .get("concat")
         .or_else(|| elem.get("elem")?.get("val")?.get("concat"))?
         .as_array()?;
-    let [addr, protocol, port] = concat.as_slice() else {
+    let [addr, l4, port] = concat.as_slice() else {
         return None;
     };
+    let addr: IpAddr = addr.as_str()?.parse().ok()?;
+    let port = u16::try_from(port.as_u64()?).ok()?;
     Some(Refusal {
-        addr: addr.as_str()?.parse().ok()?,
-        protocol: protocol.as_str()?.to_string(),
-        port: u16::try_from(port.as_u64()?).ok()?,
+        addr,
+        protocol: l4.as_str()?.to_string(),
+        port,
+        is_worker_protocol: protocol.contains(&SocketAddr::new(addr, port)),
     })
 }
 
@@ -652,26 +728,39 @@ pub struct ServerHosts {
     pub protocol: Option<Endpoint>,
 }
 
-impl ServerHosts {
-    fn each(&self) -> impl Iterator<Item = &Endpoint> {
-        self.repo.iter().chain(&self.protocol)
-    }
+/// What the server's hosts resolve to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ServerAddrs {
+    /// Every address of its hosts, deduplicated.
+    addrs: Vec<IpAddr>,
+    /// The endpoints of the worker protocol.
+    protocol: Vec<SocketAddr>,
 }
 
-/// Every address that the server's hosts resolve to now. Blocking: DNS.
+/// What the server's hosts resolve to now. Blocking: DNS.
 ///
 /// # Errors
 /// When one does not resolve.
-fn server_addrs(server: &ServerHosts) -> Result<Vec<IpAddr>, Cause> {
-    let mut addrs = Vec::new();
-    for host in server.each() {
-        let found = lookup(&host.host, host.port)
-            .map_err(|e| Cause::ServerUnresolved(format!("{}: {e}", host.host)))?;
-        addrs.extend(found.iter().map(SocketAddr::ip));
+fn server_addrs(server: &ServerHosts) -> Result<ServerAddrs, Cause> {
+    let resolve = |host: &Endpoint| {
+        lookup(&host.host, host.port)
+            .map_err(|e| Cause::ServerUnresolved(format!("{}: {e}", host.host)))
+    };
+    let mut found = ServerAddrs::default();
+    if let Some(repo) = &server.repo {
+        found
+            .addrs
+            .extend(resolve(repo)?.iter().map(SocketAddr::ip));
     }
-    addrs.sort_unstable();
-    addrs.dedup();
-    Ok(addrs)
+    if let Some(protocol) = &server.protocol {
+        found.protocol = resolve(protocol)?;
+        found
+            .addrs
+            .extend(found.protocol.iter().map(SocketAddr::ip));
+    }
+    found.addrs.sort_unstable();
+    found.addrs.dedup();
+    Ok(found)
 }
 
 /// What a build's policy is made from, besides the server's hosts, before any
@@ -685,6 +774,8 @@ pub struct Inputs {
     pub pacman_conf: PathBuf,
     /// The mirrorlist the server sent for the build, if any.
     pub mirrorlist: Option<String>,
+    /// Whether the build may reach the local network, as its job says.
+    pub local_network: LocalNetwork,
 }
 
 /// A policy resolved for one build, with what could not be.
@@ -717,18 +808,25 @@ fn shown(endpoint: &Endpoint) -> String {
 }
 
 /// Resolve everything a build's policy names; a server's host that does not
-/// resolve adds nothing. Blocking: DNS.
+/// resolve adds nothing. The worker protocol's endpoints are those resolved
+/// now and the `known_protocol` ones, which startup resolved, so a failed
+/// lookup never leaves it out. Blocking: DNS.
 ///
 /// # Errors
 /// When the build's `pacman.conf` cannot be read.
-fn resolve(server: &ServerHosts, inputs: &Inputs) -> Result<Resolved> {
+fn resolve(
+    server: &ServerHosts,
+    known_protocol: &[SocketAddr],
+    inputs: &Inputs,
+) -> Result<Resolved> {
     // The build's pacman.conf allows the repository itself.
-    let mut server_addrs = Vec::new();
-    for host in server.each() {
-        if let Ok(addrs) = lookup(&host.host, host.port) {
-            server_addrs.extend(addrs.iter().map(SocketAddr::ip));
-        }
-    }
+    let found = |host: &Endpoint| lookup(&host.host, host.port).unwrap_or_default();
+    let repo = server.repo.as_ref().map(found).unwrap_or_default();
+    let mut protocol = server.protocol.as_ref().map(found).unwrap_or_default();
+    protocol.extend_from_slice(known_protocol);
+    protocol.sort_unstable();
+    protocol.dedup();
+    let mut server_addrs: Vec<IpAddr> = repo.iter().chain(&protocol).map(SocketAddr::ip).collect();
     server_addrs.sort_unstable();
     server_addrs.dedup();
 
@@ -770,6 +868,8 @@ fn resolve(server: &ServerHosts, inputs: &Inputs) -> Result<Resolved> {
         policy: Policy {
             resolvers: resolvers(&resolv),
             allowed,
+            protocol,
+            local_network: inputs.local_network,
         },
         server: server_addrs,
         links: Vec::new(),
@@ -927,9 +1027,10 @@ fn listing(table: &Table) -> Result<serde_json::Value> {
     serde_json::from_str(&raw).context("parsing nft's listing")
 }
 
-/// Remove one build's rules, returning what it was refused.
-fn remove(table: &Table, build_id: i32) -> Result<Vec<Refusal>> {
-    let found = installed(&listing(table)?, build_id);
+/// Remove one build's rules, returning what it was refused. `protocol` holds
+/// the worker protocol's endpoints.
+fn remove(table: &Table, build_id: i32, protocol: &[SocketAddr]) -> Result<Vec<Refusal>> {
+    let found = installed(&listing(table)?, build_id, protocol);
     let script = removal_script(table, &found);
     if !script.is_empty() {
         load(&script)?;
@@ -1005,10 +1106,10 @@ fn fall_back(mode: Mode, table: &Table, cause: Cause) -> Status {
 }
 
 /// Put the policy in place, or fall back as `mode` asks. Blocking.
-fn place(mode: Mode, table: &Table, cgroups: Option<&Hierarchy>, server: &ServerHosts) -> Status {
+fn place(mode: Mode, table: &Table, cgroups: Option<&Hierarchy>, server: &ServerHosts) -> State {
     match put_in_place(table, cgroups, server) {
-        Ok(()) => Status::Enforced,
-        Err(cause) => fall_back(mode, table, cause),
+        Ok(protocol) => State::enforced(protocol),
+        Err(cause) => State::new(fall_back(mode, table, cause)),
     }
 }
 
@@ -1057,7 +1158,15 @@ pub struct BuildNetwork {
     /// and what it does on it never interleave with another's. Never held
     /// while a build's names resolve.
     state: Arc<tokio::sync::Mutex<State>>,
+    /// Whether this run logged [`OLD_SERVER_WARNING`].
+    is_old_server_warned: AtomicBool,
 }
+
+/// What the worker logs the first time that a job leaves out
+/// `local_network`.
+const OLD_SERVER_WARNING: &str = "the server sends no local-network decision, so it is older \
+     than 0.7.0: builds may reach the local network, as with 0.6.0. Upgrade the server to keep \
+     builds off it";
 
 /// The status, and what goes with it.
 #[derive(Debug, PartialEq, Eq)]
@@ -1066,6 +1175,10 @@ struct State {
     /// Whether a build told the server the cause of the status, or claimed
     /// to.
     is_reported: bool,
+    /// The worker protocol's endpoints, as resolved when the policy was put
+    /// in place. Every build with access is refused them, whatever its own
+    /// lookup finds.
+    protocol: Vec<SocketAddr>,
 }
 
 impl State {
@@ -1073,18 +1186,28 @@ impl State {
         Self {
             status,
             is_reported: false,
+            protocol: Vec::new(),
         }
     }
 
-    /// Set the status, and say so when it changed. A cause of the kind
-    /// recorded already, whose text may differ from one attempt to the next,
-    /// changes nothing.
-    fn record(&mut self, status: Status) {
-        if self.status.is_like(&status) {
+    /// The policy in place, with the worker protocol's endpoints resolved.
+    const fn enforced(protocol: Vec<SocketAddr>) -> Self {
+        Self {
+            status: Status::Enforced,
+            is_reported: false,
+            protocol,
+        }
+    }
+
+    /// Take the status of `new`, and say so when it changed. A cause of the
+    /// kind recorded already, whose text may differ from one attempt to the
+    /// next, changes nothing.
+    fn record(&mut self, new: Self) {
+        if self.status.is_like(&new.status) {
             return;
         }
-        say(&status);
-        *self = Self::new(status);
+        say(&new.status);
+        *self = new;
     }
 
     /// Whether the status is a build without the policy, for a cause like
@@ -1145,15 +1268,15 @@ impl BuildNetwork {
                 State::new(Status::Off)
             }
             Mode::Auto | Mode::Required => {
-                let status = place(mode, &table, cgroups, &server);
-                match &status {
+                let state = place(mode, &table, cgroups, &server);
+                match &state.status {
                     Status::Enforced => tracing::info!(
                         "Build network policy in place (table inet {table}): builds are \
                          matched by their cgroup"
                     ),
                     status => say(status),
                 }
-                State::new(status)
+                state
             }
         };
         Self {
@@ -1162,7 +1285,17 @@ impl BuildNetwork {
             cgroups: cgroups.cloned(),
             server,
             state: Arc::new(tokio::sync::Mutex::new(state)),
+            is_old_server_warned: AtomicBool::new(false),
         }
+    }
+
+    /// The warning for a job from a server older than 0.7.0, whose builds
+    /// reach the local network: once per run, and `None` after that.
+    pub fn old_server_warning(&self) -> Option<&'static str> {
+        if self.is_old_server_warned.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(OLD_SERVER_WARNING)
     }
 
     /// Try again to put the policy in place, when it could not be for a
@@ -1236,9 +1369,13 @@ impl BuildNetwork {
         cgroup: Option<&BuildCgroup>,
         inputs: Inputs,
     ) -> Result<Opened> {
-        if let Some(opened) = self.state.lock().await.unenforced() {
-            return opened;
-        }
+        let known_protocol = {
+            let state = self.state.lock().await;
+            if let Some(opened) = state.unenforced() {
+                return opened;
+            }
+            state.protocol.clone()
+        };
         // An enforced policy has the builds' cgroup, which nftables can name.
         let cgroup = cgroup
             .and_then(BuildCgroup::name)
@@ -1252,7 +1389,7 @@ impl BuildNetwork {
         let (state, server) = (Arc::clone(&self.state), self.server.clone());
         tokio::task::spawn_blocking(move || {
             // Without the lock: a lookup can take seconds.
-            let resolved = resolve_build(build.id, &server, &inputs)?;
+            let resolved = resolve_build(build.id, &server, &known_protocol, &inputs)?;
             let mut state = state.blocking_lock();
             // The status may have changed while the names resolved.
             if let Some(opened) = state.unenforced() {
@@ -1277,17 +1414,23 @@ fn say(status: &Status) {
     }
 }
 
-/// Resolve one build's policy, and read the host's links. Blocking: DNS.
+/// Resolve one build's policy, the worker protocol's `known_protocol`
+/// endpoints included, and read the host's links. Blocking: DNS.
 ///
 /// # Errors
 /// When the build's `pacman.conf` cannot be read.
-fn resolve_build(build_id: i32, server: &ServerHosts, inputs: &Inputs) -> Result<Resolved> {
+fn resolve_build(
+    build_id: i32,
+    server: &ServerHosts,
+    known_protocol: &[SocketAddr],
+    inputs: &Inputs,
+) -> Result<Resolved> {
     // What startup read is in the sets already: this only adds to it.
     let links = local::links().unwrap_or_else(|e| {
         tracing::warn!("build {build_id} is refused only the links read at startup: {e:#}");
         Vec::new()
     });
-    let mut resolved = resolve(server, inputs)?;
+    let mut resolved = resolve(server, known_protocol, inputs)?;
     resolved.links = links;
     Ok(resolved)
 }
@@ -1318,11 +1461,11 @@ impl Build {
         let cause = Cause::TableRemoved(self.table.name().to_string());
         // The policy was enforced, so the mode is auto or required.
         if self.mode == Mode::Required {
-            state.record(Status::Declining(cause.clone()));
+            state.record(State::new(Status::Declining(cause.clone())));
             return Err(e.context(cause.refusal()));
         }
         tracing::warn!("build {}'s network rules did not load: {e:#}", self.id);
-        state.record(Status::Unprotected(cause.clone()));
+        state.record(State::new(Status::Unprotected(cause.clone())));
         Ok(Opened::Unprotected(cause))
     }
 }
@@ -1338,20 +1481,22 @@ fn load_build(
     resolved: &Resolved,
 ) -> Result<BuildRules> {
     // A chain left by an earlier attempt under the same id.
-    let _ = remove(&table, build_id);
+    let _ = remove(&table, build_id, &[]);
     let script = local_script(&table, &resolved.links, &resolved.server)
         + &build_script(&table, build_id, cgroup, &resolved.policy);
     load(&script).context("loading the build's network rules")?;
     Ok(BuildRules {
         table,
         build_id,
+        protocol: resolved.policy.protocol.clone(),
         skipped: resolved.skipped.clone(),
         open: true,
     })
 }
 
 /// Make the table afresh, and check that it holds a process in the builds'
-/// cgroup. Blocking.
+/// cgroup. Blocking. Returns the worker protocol's endpoints that it
+/// resolved.
 ///
 /// # Errors
 /// With why, when builds cannot be matched by their cgroup here, `nft` cannot
@@ -1361,15 +1506,15 @@ fn put_in_place(
     table: &Table,
     cgroups: Option<&Hierarchy>,
     server: &ServerHosts,
-) -> Result<(), Cause> {
+) -> Result<Vec<SocketAddr>, Cause> {
     let hierarchy = cgroups.ok_or(Cause::NoCgroup)?;
     let builds = hierarchy
         .builds_name()
         .ok_or_else(|| Cause::UnquotableCgroup(hierarchy.builds_dir().to_path_buf()))?;
     let server = server_addrs(server)?;
     let links = local::links().map_err(|e| Cause::LinksUnreadable(format!("{e:#}")))?;
-    load(&(baseline_script(table, &builds) + &local_script(table, &links, &server))).map_err(
-        |e| match e {
+    load(&(baseline_script(table, &builds) + &local_script(table, &links, &server.addrs)))
+        .map_err(|e| match e {
             NftError::NoSudo(e) => Cause::SudoMissing(e),
             NftError::Missing(e) => Cause::NftMissing(e),
             NftError::Denied(e) => Cause::NftDenied(e),
@@ -1378,10 +1523,9 @@ fn put_in_place(
             // What the baseline adds to an ordinary table is its match on
             // the builds' cgroup.
             NftError::Failed(e) => Cause::CgroupMatchRefused(e),
-        },
-    )?;
+        })?;
     match probe(hierarchy) {
-        Ok(Probe::Refused) => Ok(()),
+        Ok(Probe::Refused) => Ok(server.protocol),
         Ok(Probe::Connected) => Err(Cause::ProbeConnected),
         Err(e) => Err(Cause::ProbeFailed(format!("{e:#}"))),
     }
@@ -1528,6 +1672,8 @@ unsafe fn connect_in_child(handle: &OwnedFd, addr: &libc::sockaddr_in) -> i32 {
 pub struct BuildRules {
     table: Table,
     build_id: i32,
+    /// The worker protocol's endpoints, which its refusals are told apart by.
+    protocol: Vec<SocketAddr>,
     skipped: Vec<String>,
     open: bool,
 }
@@ -1540,14 +1686,16 @@ impl BuildRules {
     }
 
     /// Remove the rules once the build is over, returning what it was
-    /// refused, each with why.
-    pub async fn close(mut self) -> Vec<String> {
+    /// refused.
+    pub async fn close(mut self) -> Vec<Refusal> {
         self.open = false;
         let build_id = self.build_id;
         let table = self.table.clone();
-        let refused = tokio::task::spawn_blocking(move || remove(&table, build_id)).await;
+        let protocol = std::mem::take(&mut self.protocol);
+        let refused =
+            tokio::task::spawn_blocking(move || remove(&table, build_id, &protocol)).await;
         match refused {
-            Ok(Ok(refused)) => refused.iter().map(explain).collect(),
+            Ok(Ok(refused)) => refused,
             Ok(Err(e)) => {
                 tracing::warn!("could not remove build {build_id}'s network rules: {e:#}");
                 Vec::new()
@@ -1568,7 +1716,7 @@ impl Drop for BuildRules {
         let build_id = self.build_id;
         let table = self.table.clone();
         let removal = move || {
-            if let Err(e) = remove(&table, build_id) {
+            if let Err(e) = remove(&table, build_id, &[]) {
                 tracing::warn!("could not remove build {build_id}'s network rules: {e:#}");
             }
         };
@@ -1581,7 +1729,11 @@ impl Drop for BuildRules {
 }
 
 /// A refusal as the build's log says it.
-fn explain(refusal: &Refusal) -> String {
+#[must_use]
+pub fn explain(refusal: &Refusal) -> String {
+    if refusal.is_worker_protocol {
+        return format!("{refusal}: the server's worker protocol, which builds never reach");
+    }
     format!(
         "{refusal}: a local address; if the build needs it, the worker's \
          WORKER_BUILD_ALLOW can allow it (host:port)"
@@ -1613,12 +1765,14 @@ mod tests {
         addr.parse().unwrap()
     }
 
-    /// The compose deployment: the server and its repository on one address,
-    /// Docker's resolver, a LAN mirror.
+    /// The compose deployment: the server, its repository and its worker
+    /// protocol on one address, Docker's resolver, a LAN mirror.
     fn compose() -> Policy {
         Policy {
             resolvers: vec![ip("127.0.0.11")],
             allowed: vec![sock("172.18.0.2:8081"), sock("192.168.1.5:7878")],
+            protocol: vec![sock("172.18.0.2:8083")],
+            local_network: LocalNetwork::Refused,
         }
     }
 
@@ -1701,6 +1855,94 @@ mod tests {
             !chain
                 .iter()
                 .any(|r| r.contains("8080") || r.contains("8083")),
+            "{chain:#?}"
+        );
+    }
+
+    /// A build that may reach the local network is refused the worker
+    /// protocol after its allowlist, then accepts every destination but
+    /// loopback, each before and after NAT, ahead of the rule that marks the
+    /// worker host's addresses and the local ranges' refusal. Loopback goes
+    /// on to those rules, as in a build without access, which has neither.
+    #[test]
+    fn the_local_network_is_accepted_but_loopback_and_the_worker_protocol() {
+        let policy = Policy {
+            local_network: LocalNetwork::Reachable,
+            ..compose()
+        };
+        let chain = rules(
+            &build_script(&table(), 42, &cgroup("builds/build-42"), &policy),
+            "build-42",
+        );
+        let position = |rule: &str| chain.iter().position(|r| r == rule);
+        let allow = chain
+            .iter()
+            .position(|r| r.contains(". ct original proto-dst {") && r.ends_with("accept"))
+            .unwrap();
+        let protocol = position(
+            "meta l4proto { tcp, udp } ct original ip daddr . ct original proto-dst \
+             { 172.18.0.2 . 8083 } goto build-42-refuse",
+        )
+        .expect("a refusal of the worker protocol");
+        let protocol_after_nat = position(
+            "meta l4proto { tcp, udp } ip daddr . th dport { 172.18.0.2 . 8083 } \
+             goto build-42-refuse",
+        )
+        .expect("a refusal of the worker protocol after NAT");
+        let v4 = position("ct original ip daddr != 127.0.0.0/8 ip daddr != 127.0.0.0/8 accept")
+            .expect("an IPv4 accept");
+        let v6 = position("ct original ip6 daddr != ::1 ip6 daddr != ::1 accept")
+            .expect("an IPv6 accept");
+        let mark = chain
+            .iter()
+            .position(|r| r.starts_with("fib daddr type local"))
+            .unwrap();
+        assert!(
+            [allow, protocol, protocol_after_nat, v4, v6, mark].is_sorted(),
+            "{chain:#?}"
+        );
+        // No IPv6 endpoint, so no IPv6 refusal.
+        assert_eq!(
+            chain.iter().filter(|r| r.contains("8083")).count(),
+            2,
+            "{chain:#?}"
+        );
+
+        let without = rules(
+            &build_script(&table(), 42, &cgroup("builds/build-42"), &compose()),
+            "build-42",
+        );
+        assert!(
+            !without
+                .iter()
+                .any(|r| r.contains("daddr != ") || r.contains("8083")),
+            "{without:#?}"
+        );
+    }
+
+    /// A worker protocol on the repository's `address:port`, as behind one
+    /// TLS passthrough on 443: the allowlist accepts it first, so the
+    /// repository stays reachable to a build with access.
+    #[test]
+    fn a_worker_protocol_shared_with_the_repository_stays_reachable() {
+        let policy = Policy {
+            allowed: vec![sock("203.0.113.9:443")],
+            protocol: vec![sock("203.0.113.9:443")],
+            local_network: LocalNetwork::Reachable,
+            ..Policy::default()
+        };
+        let chain = rules(
+            &build_script(&table(), 42, &cgroup("builds/build-42"), &policy),
+            "build-42",
+        );
+        let position = |end: &str| {
+            chain
+                .iter()
+                .position(|r| r.contains("{ 203.0.113.9 . 443 }") && r.ends_with(end))
+                .unwrap()
+        };
+        assert!(
+            position("accept") < position("goto build-42-refuse"),
             "{chain:#?}"
         );
     }
@@ -1862,6 +2104,7 @@ mod tests {
             allow: Vec::new(),
             pacman_conf,
             mirrorlist: None,
+            local_network: LocalNetwork::Refused,
         }
     }
 
@@ -1873,7 +2116,8 @@ mod tests {
     }
 
     /// The worker protocol's host is refused but for nothing, beside the
-    /// repository's, which the build's `pacman.conf` allows at its port.
+    /// repository's, which the build's `pacman.conf` allows at its port. The
+    /// worker protocol's own endpoint is what a build with access is refused.
     #[test]
     fn the_server_is_its_repositorys_host_and_its_protocols() {
         let dir = tempfile::tempdir().unwrap();
@@ -1881,12 +2125,49 @@ mod tests {
             repo: Some(endpoint("127.0.0.2", 8081)),
             protocol: Some(endpoint("127.0.0.3", 8083)),
         };
-        let resolved = resolve(&server, &inputs_in(dir.path(), "127.0.0.2:8081")).unwrap();
+        let resolved = resolve(&server, &[], &inputs_in(dir.path(), "127.0.0.2:8081")).unwrap();
         assert_eq!(resolved.server, [ip("127.0.0.2"), ip("127.0.0.3")]);
         assert_eq!(resolved.policy.allowed, [sock("127.0.0.2:8081")]);
+        assert_eq!(resolved.policy.protocol, [sock("127.0.0.3:8083")]);
         assert_eq!(
             server_addrs(&server).unwrap(),
-            [ip("127.0.0.2"), ip("127.0.0.3")]
+            ServerAddrs {
+                addrs: vec![ip("127.0.0.2"), ip("127.0.0.3")],
+                protocol: vec![sock("127.0.0.3:8083")],
+            }
+        );
+    }
+
+    /// A build is refused the worker protocol's endpoints that startup
+    /// resolved, beside those that its own lookup finds, so a lookup that
+    /// fails for the build never opens the worker protocol.
+    #[test]
+    fn the_worker_protocol_resolved_at_startup_stays_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = inputs_in(dir.path(), "127.0.0.2:8081");
+        let known = [sock("127.0.0.3:8083"), sock("[::1]:8083")];
+        let unresolved = ServerHosts {
+            repo: Some(endpoint("127.0.0.2", 8081)),
+            protocol: Some(endpoint("does-not-resolve.invalid", 8083)),
+        };
+        let resolved = resolve(&unresolved, &known, &inputs).unwrap();
+        assert_eq!(
+            resolved.policy.protocol,
+            [sock("127.0.0.3:8083"), sock("[::1]:8083")]
+        );
+        assert_eq!(
+            resolved.server,
+            [ip("127.0.0.2"), ip("127.0.0.3"), ip("::1")]
+        );
+
+        let resolved_again = ServerHosts {
+            protocol: Some(endpoint("127.0.0.3", 8083)),
+            ..unresolved
+        };
+        let resolved = resolve(&resolved_again, &known, &inputs).unwrap();
+        assert_eq!(
+            resolved.policy.protocol,
+            [sock("127.0.0.3:8083"), sock("[::1]:8083")]
         );
     }
 
@@ -1919,7 +2200,7 @@ mod tests {
             protocol: Some(endpoint("127.0.0.3", 8083)),
         };
         let inputs = inputs_in(dir.path(), "does-not-resolve.invalid:8081");
-        let resolved = resolve(&server, &inputs).unwrap();
+        let resolved = resolve(&server, &[], &inputs).unwrap();
         assert_eq!(resolved.server, [ip("127.0.0.3")]);
         assert!(resolved.policy.allowed.is_empty());
         assert!(
@@ -2053,7 +2334,7 @@ mod tests {
 
     #[test]
     fn a_builds_rules_are_found_by_name_and_nothing_else() {
-        let found = installed(&listing_json(), 42);
+        let found = installed(&listing_json(), 42, &[sock("10.0.0.2:8083")]);
         assert_eq!(
             found.rules,
             [
@@ -2077,11 +2358,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["10.0.0.2:8080/tcp", "10.0.0.2:8083/tcp"]
         );
+        assert_eq!(
+            found
+                .refused
+                .iter()
+                .map(|r| r.is_worker_protocol)
+                .collect::<Vec<_>>(),
+            [false, true]
+        );
     }
 
     #[test]
     fn removal_takes_the_hooks_before_the_chains() {
-        let script = removal_script(&table(), &installed(&listing_json(), 42));
+        let script = removal_script(&table(), &installed(&listing_json(), 42, &[]));
         assert_eq!(
             script,
             "delete rule inet aurcache_worker_5e1f0a2b3c4d5e6f each_build handle 35\n\
@@ -2093,7 +2382,10 @@ mod tests {
              delete set inet aurcache_worker_5e1f0a2b3c4d5e6f build-42-refused4\n\
              delete set inet aurcache_worker_5e1f0a2b3c4d5e6f build-42-refused6\n"
         );
-        assert_eq!(removal_script(&table(), &installed(&listing_json(), 7)), "");
+        assert_eq!(
+            removal_script(&table(), &installed(&listing_json(), 7, &[])),
+            ""
+        );
     }
 
     #[test]
@@ -2190,7 +2482,16 @@ mod tests {
             cgroups: None,
             server: ServerHosts::default(),
             state: Arc::new(tokio::sync::Mutex::new(state)),
+            is_old_server_warned: AtomicBool::new(false),
         }
+    }
+
+    /// The warning about an old server comes once per run.
+    #[test]
+    fn an_old_server_is_warned_about_once() {
+        let net = network(Mode::Required, State::new(Status::Enforced));
+        assert_eq!(net.old_server_warning(), Some(OLD_SERVER_WARNING));
+        assert_eq!(net.old_server_warning(), None);
     }
 
     /// One build at a time claims the report of a status, until a report
@@ -2206,6 +2507,7 @@ mod tests {
                     allow: Vec::new(),
                     pacman_conf: PathBuf::new(),
                     mirrorlist: None,
+                    local_network: LocalNetwork::Refused,
                 },
             )
             .await
@@ -2224,11 +2526,11 @@ mod tests {
         net.release_report(&removed).await;
         let mut state = net.state.lock().await;
         assert!(state.is_reported);
-        state.record(Status::Unprotected(Cause::NoCgroup));
+        state.record(State::new(Status::Unprotected(Cause::NoCgroup)));
         assert!(state.is_reported);
-        state.record(Status::Unprotected(removed.clone()));
+        state.record(State::new(Status::Unprotected(removed.clone())));
         assert!(!state.is_reported);
-        state.record(Status::Enforced);
+        state.record(State::new(Status::Enforced));
         assert_eq!(*state, State::new(Status::Enforced));
     }
 
@@ -2239,14 +2541,16 @@ mod tests {
         let unresolved = |e: &str| Status::Unprotected(Cause::ServerUnresolved(e.to_string()));
         let mut state = State::new(unresolved("aurcache.lan: timed out"));
         state.is_reported = true;
-        state.record(unresolved("aurcache.lan: no address"));
+        state.record(State::new(unresolved("aurcache.lan: no address")));
         assert!(state.is_reported);
         assert_eq!(state.status, unresolved("aurcache.lan: timed out"));
-        state.record(Status::Unprotected(Cause::LinksUnreadable(String::new())));
+        state.record(State::new(Status::Unprotected(Cause::LinksUnreadable(
+            String::new(),
+        ))));
         assert!(!state.is_reported);
-        state.record(Status::Declining(Cause::LinksUnreadable(
+        state.record(State::new(Status::Declining(Cause::LinksUnreadable(
             "other".to_string(),
-        )));
+        ))));
         assert!(matches!(state.status, Status::Declining(_)));
     }
 
@@ -2264,6 +2568,7 @@ mod tests {
             allow: Vec::new(),
             pacman_conf: PathBuf::new(),
             mirrorlist: None,
+            local_network: LocalNetwork::Refused,
         };
         let Err(e) = net.open(1, None, inputs).await else {
             panic!("a build ran on a worker that declines builds");
@@ -2278,11 +2583,29 @@ mod tests {
             addr: ip("192.168.1.9"),
             protocol: "tcp".to_string(),
             port: 3632,
+            is_worker_protocol: false,
         };
         assert_eq!(
             explain(&refusal),
             "192.168.1.9:3632/tcp: a local address; if the build needs it, the \
              worker's WORKER_BUILD_ALLOW can allow it (host:port)"
+        );
+    }
+
+    /// The allowlist comes before the refusal of the worker protocol, so
+    /// allowing it would open it: its refusal says that builds never reach
+    /// it instead.
+    #[test]
+    fn a_refused_worker_protocol_is_not_offered_the_allowlist() {
+        let refusal = Refusal {
+            addr: ip("192.168.1.2"),
+            protocol: "tcp".to_string(),
+            port: 8083,
+            is_worker_protocol: true,
+        };
+        assert_eq!(
+            explain(&refusal),
+            "192.168.1.2:8083/tcp: the server's worker protocol, which builds never reach"
         );
     }
 }

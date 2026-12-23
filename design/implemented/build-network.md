@@ -71,6 +71,10 @@ explicitly. For each address family, in order:
    refusing them would fail their builds (see *Telling a build's own listeners
    apart*).
 
+   A build whose package may reach the local network skips this rule for
+   every destination but loopback and the worker protocol (see *Packages
+   that may reach the local network*).
+
    Rule 4 matches the destination, so the internet stays reachable through
    the gateway: an internet destination is in no prefix of the host's
    addresses. Routes are not read: an IPv4 gateway is in the prefix of an
@@ -149,6 +153,45 @@ so a package that needs one more host does not have to repeat the global list.
 protocol 1 is unchanged. A worker that predates the field ignores it: one
 without this policy (0.6.0's) lets its builds reach those hosts anyway, as it
 lets them reach the whole local network, and one with the policy refuses them.
+
+## Packages that may reach the local network
+
+A package's `build_local_network` setting (`auto`, `on` or `off`) lets its
+builds past rule 4 for every destination but loopback and the worker
+protocol: the private ranges, the worker's links and own addresses, and the
+server's hosts on every port but the worker protocol's.
+`auto`, the default, is on for a package from a git repository on the local
+network: a local path, or a host with no public IPv4 address and either a
+local address other than loopback or only loopback addresses. The server
+decides when it adds the package and again at each version check. Such a
+package is the operator's own, and its sources are often on that same host,
+which may be the server's, behind the same proxy. An AUR package is the one
+that may know the network and probe it. The server resolves the setting and
+sends the answer in `JobDescriptor::local_network`, an optional field of
+protocol 1. A server older than 0.7.0 sends none, and the worker then keeps
+0.6.0's behaviour: the local network is reachable, and loopback and the
+worker protocol are refused. The design is
+`design/implemented/build-local-network.md`.
+
+Right after its allowlist, the build's own chain refuses the worker
+protocol's endpoints: every address that the worker's host for it resolves
+to, at the port that the worker dials. A build never needs the worker
+protocol, and its registration takes no client certificate. The allowlist
+comes first, so a worker protocol on the repository's `address:port` stays
+reachable, as it does for every build (see *What it still cannot cover*).
+
+Then the chain accepts `ct original ip daddr != 127.0.0.0/8 ip daddr !=
+127.0.0.0/8` and `ct original ip6 daddr != ::1 ip6 daddr != ::1`, before the
+rule that marks packets to the worker host's addresses for the input hook.
+An accept there ends the output hook, so the baseline's refusals after the
+jump to `each_build` do not see the packet. Loopback goes on to the rules
+that every build has, so a build reaches only its own listeners there. The
+rule matches the destination before NAT (`ct original`) and after it: the
+chain is at the filter priority, after the output hook's DNAT, so `ip daddr`
+is the translated address. An output DNAT can thus turn neither a loopback
+destination into an accepted one, nor an accepted one into loopback. A build
+with access also reaches what other builds of the worker listen on at the
+worker host's other addresses.
 
 ## Name resolution
 
@@ -348,8 +391,10 @@ Every refusal in a build's own rules (by cgroup) is added to a dynamic set of
 that build's (`address . protocol . port`, at most 1024), in a rule of its own
 so a full set never stops the refusal. When the build ends, the worker lists the
 set, removes the rules, and appends to the build's log what was refused, with a
-pointer to `WORKER_BUILD_ALLOW`. No kernel log is involved, so nothing needs
-reading `dmesg`.
+pointer to `WORKER_BUILD_ALLOW`. When the job said that the build may not
+reach the local network and something other than loopback was refused, the
+log also names `build_local_network` and how to turn it on. No kernel log is
+involved, so nothing needs reading `dmesg`.
 
 ### Failure
 
@@ -444,7 +489,13 @@ reported, and the worker process itself reaches all of them. A repository beyond
 routed address, is reached on its port while another port of its address is
 refused and reported, and another routed address stays reachable; a worker
 protocol on a routed address is refused on every port while the repository is
-elsewhere. Further tests check that a build cancelled while its rules load has
+elsewhere. A build whose job lets it reach the local network reaches a private
+address routed to that host, the host's addresses on the link, the
+server's host on a port other than the repository's, and an address of the
+worker host, while a service on loopback stays refused and is the only
+refusal reported; a build of the same worker without it is refused all of
+them but the repository.
+Further tests check that a build cancelled while its rules load has
 them loaded and then removed (as `nft monitor` reports), that a build opened
 while another runs leaves that one refused the server's other ports, and that
 two workers' tables coexist in one network namespace.

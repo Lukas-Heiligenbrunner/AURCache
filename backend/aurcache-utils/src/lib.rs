@@ -26,6 +26,8 @@ pub mod settings;
 /// Signing what the repository published before it signed.
 pub mod signing;
 pub mod snapshot;
+/// Whether a package's git repository is on the local network.
+pub mod source_host;
 /// The server's SSH key for cloning package sources.
 pub mod ssh;
 /// The numbers the stats page and the dashboard show.

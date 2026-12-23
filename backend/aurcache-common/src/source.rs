@@ -36,6 +36,31 @@ pub enum SourceData {
     Upload { archive: Vec<u8> },
 }
 
+/// Where a package's git repository is, as the server resolved its host. With
+/// `build_local_network` at `auto`, a local one lets the package's builds
+/// reach the local network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(
+    feature = "db",
+    derive(sea_orm::DeriveActiveEnum, sea_orm::EnumIter),
+    sea_orm(rs_type = "String", db_type = "Text")
+)]
+pub enum SourceHost {
+    /// On the server itself (a local path), or a host with no public IPv4
+    /// address and either a local address other than loopback or only
+    /// loopback addresses. A global IPv6 address does not count.
+    #[cfg_attr(feature = "db", sea_orm(string_value = "local"))]
+    Local,
+    /// A host with a public IPv4 address, or with only global IPv6 addresses
+    /// (with or without loopback). Also how a value that this build does not
+    /// know reads.
+    #[cfg_attr(feature = "db", sea_orm(string_value = "remote"))]
+    #[serde(other)]
+    Remote,
+}
+
 /// Whether a package someone typed is a git remote rather than an AUR name.
 ///
 /// Git URLs either use the SCP-like `user@host:path` shorthand — any user, not

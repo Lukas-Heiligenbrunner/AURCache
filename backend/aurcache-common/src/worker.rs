@@ -293,6 +293,30 @@ pub struct JobDescriptor {
     /// alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_key: Option<String>,
+    /// Whether the build may reach the local network past the worker's build
+    /// network policy: the package's `build_local_network` setting, resolved.
+    ///
+    /// Always sent by a server that has the setting. Absent from one that
+    /// does not, older than 0.7.0, whose workers let builds reach the local
+    /// network: a worker keeps that for the build, as with
+    /// [`LocalNetwork::Reachable`], and warns that the server is old. A
+    /// worker names the setting in a build's log only when it is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_network: Option<LocalNetwork>,
+}
+
+/// Whether a build may reach the local network.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LocalNetwork {
+    /// Past the policy: every destination but loopback and the worker
+    /// protocol.
+    Reachable,
+    /// Held to the policy. Also how a value the worker does not know reads.
+    #[default]
+    #[serde(other)]
+    Refused,
 }
 
 /// One `git+` source of a build, as the worker needs to find it.
@@ -471,6 +495,7 @@ mod tests {
             timeout_secs: Some(3600),
             expected_version: "1.0-1".into(),
             ssh_key: Some("gitlab".into()),
+            local_network: None,
             pgp_keys: vec!["ABCDEF".into()],
             vcs_sources: vec![JobVcsSource {
                 source_url: "git+https://example.test/repo.git".into(),

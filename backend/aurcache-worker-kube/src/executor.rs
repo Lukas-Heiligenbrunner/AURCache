@@ -624,6 +624,7 @@ fn probe(cfg: &Config) -> Result<Pod> {
         timeout_secs: None,
         expected_version: String::new(),
         ssh_key: None,
+        local_network: None,
     };
     pod::render(cfg, &job, None)
 }

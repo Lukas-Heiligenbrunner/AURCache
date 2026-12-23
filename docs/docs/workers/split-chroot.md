@@ -591,7 +591,9 @@ connection a build makes, in this order:
 2. **The allowlist is allowed**, exact `host:port` pairs: the hosts named by
    the `Server =` lines of the build's `pacman.conf` (AURCache's repository, a
    LAN mirror, the mirrorlist that AURCache sends), and `WORKER_BUILD_ALLOW`.
-3. **Local destinations are refused**:
+3. **Local destinations are refused**, unless the package's builds may reach
+   the local network (see
+   [below](#packages-that-may-reach-the-local-network)):
    - loopback, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
      `169.254.0.0/16`, `100.64.0.0/10`, `240.0.0.0/4`, `fc00::/7`,
      `fe80::/10` and multicast;
@@ -625,11 +627,19 @@ port as the repository is reachable (see below).
 
 A refusal is a TCP reset or an ICMP error, so the build fails at once rather
 than timing out, and the build's log ends with the destinations it was
-refused and why:
+refused and why. When something other than loopback was refused, the log
+also says how to let the package's builds reach the local network:
 
 ```text
 [worker] the build network policy refused connections to:
 [worker]   192.168.1.20:3632/tcp: a local address; if the build needs it, the worker's WORKER_BUILD_ALLOW can allow it (host:port)
+[worker] this package's builds may not reach the local network. A package that tries to may be probing your network. Only for a package that you trust, such as one from your own repository, set its build_local_network setting to on: on the package's page in AURCache, under Build config, or with `aurcli raw PATCH /package/hello/settings/build_local_network --body '{"value": "on"}'`
+```
+
+A build that may reach the local network says so at its start:
+
+```text
+[worker] network: this build may reach the local network (the package's build_local_network setting)
 ```
 
 Names are resolved, and the worker's links read, when each build starts, so
@@ -732,13 +742,97 @@ What the policy does not cover:
   `WORKER_BUILD_FIREWALL=required`, the next build fails instead, and the
   worker takes no more builds until you restart it.
 
-If a build needs a [distcc](https://www.distcc.org/) helper, a git server or a
+If one package needs your network, set its `build_local_network` to `on`
+(see [above](#packages-that-may-reach-the-local-network)). If every build of
+a worker needs one [distcc](https://www.distcc.org/) helper, a git server or a
 cache on your network, add it to `WORKER_BUILD_ALLOW`. A distccd that builds
 reach runs any build's compilers, so make its helpers dedicated machines, with
 `--allow` set to the workers.
 
 The [Docker worker](./docker.md#what-builds-can-reach-on-the-network) has no
 such policy yet.
+
+### Packages that may reach the local network
+
+A package's `build_local_network` setting lets its builds past rule 3: they
+may then reach every destination except loopback and the server's worker
+protocol. That includes the private ranges, your LAN, the worker's own
+addresses, and the server's hosts on every port except the worker protocol's.
+On loopback, a build still reaches only its own listeners. The worker
+protocol is refused at the addresses and the port that the worker connects
+to. If the repository shares that address and port, as with one TLS
+passthrough on 443, both stay reachable. The setting takes three values:
+
+- `auto`, the default: builds may reach the local network when the package
+  comes from a git repository on the local network. AURCache decides when it
+  adds the package and again at each version check: a `file://` URL or a
+  local path, a local address, or a host name with a local address (a
+  private, link-local, `100.64.0.0/10` or unique local IPv6 address) and no
+  public IPv4 address is on the local network. So is a host name that
+  resolves only to loopback. AUR packages, uploads and packages from public
+  git hosts are not. A global IPv6 address does not make a host public, so
+  a LAN host with one stays local. The package's page shows what `auto`
+  decided, beside the setting.
+- `on`: every build of the package may reach the local network.
+- `off`: no build of the package may.
+
+The reason is who writes the PKGBUILD. A package from your own git server is
+yours, and often fetches its sources from that same server. An AUR package is
+the one that may know your network and try to reach a service there that has
+no authentication (Ollama, the Docker API, Prometheus).
+
+Set it for one package on the package's page in AURCache, under **Build
+config**, or for every package on the **Settings** page, under **Builds**.
+`BUILD_LOCAL_NETWORK` on the server takes the place of the **Settings** page's
+value, and a package's own value still overrides it. With `aurcli`:
+
+```bash
+aurcli raw PATCH /package/<pkgbase>/settings/build_local_network --body '{"value": "on"}'
+aurcli raw PATCH /settings/build_local_network --body '{"value": "off"}'
+```
+
+A worker older than the setting ignores it. A server older than 0.7.0 sends
+nothing, and the worker then lets every build reach the local network except
+loopback and the worker protocol, as 0.6.0 did. The worker logs a warning the first time that this
+occurs. Upgrade the server to keep builds off the local network.
+`WORKER_BUILD_ALLOW` stays the way to open one exact `host:port` to every
+build of a worker.
+
+What this does not cover:
+
+- With `auto`, whoever controls the DNS of the package's git host decides.
+  A host whose owner answers only local addresses at the moment that
+  AURCache checks (DNS rebinding) counts as local. Use `auto` only with git
+  hosts whose DNS you trust, or set `off` for packages from other hosts.
+- With `auto`, a git host that is reachable only over public IPv6 and also
+  publishes a private IPv4 address counts as local.
+- A build that may reach the local network also reaches what other builds of
+  the same worker listen on at the worker host's addresses, except loopback.
+- A local mirror of AUR or GitHub repositories, such as a Gitea or Forgejo
+  pull mirror, counts as local, so its packages may reach the local network.
+  Set `off` for mirrored packages.
+- A build that may reach the local network reaches the server's hosts on
+  every port except the worker protocol's, AURCache's HTTP API included.
+  Without
+  [authentication](../Configuration/authentication.md), the API asks for no
+  token, so code that such a build runs can change settings, for example
+  turn `build_local_network` on for every package. Configure authentication
+  to prevent this.
+- A git host on your LAN that AURCache resolves only to public addresses
+  counts as remote. Examples are a LAN with only global IPv6 addresses, or a
+  NAS name with a public A record and hairpin NAT. Its builds may not reach
+  the local network until you set `on`. The build log tells you when a build
+  is refused a local destination.
+- With `auto`, AUR packages and git packages from public hosts never reach
+  the local network. Their builds did with 0.6.0. After an upgrade from
+  0.6.0, such a build that fetches from your LAN fails until you set `on`.
+  The build log says so.
+- A git server on your LAN that redirects to a public host still counts as
+  local: AURCache decides from the host in the package's URL.
+- A build of a package that may reach the local network also runs code from
+  its AUR dependencies: a `makedepends` program, or a file that a dependency
+  installs, such as one in `/etc/profile.d`. That code reaches the local
+  network too.
 
 ### When the policy cannot be applied
 

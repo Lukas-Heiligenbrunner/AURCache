@@ -85,6 +85,10 @@ pub async fn descriptor(
         .0;
 
     let ssh_key = ssh_key(db, build.pkg_id).await?;
+    let local_network = settings::get(db, settings::key::BUILD_LOCAL_NETWORK, Some(build.pkg_id))
+        .await?
+        .value;
+    let local_network = crate::source_host::access(local_network, &pkg).await;
 
     // Before `pkg.name` moves into the descriptor below.
     let packages = crate::publish::expected_pkgnames(&pkg);
@@ -103,6 +107,7 @@ pub async fn descriptor(
         pgp_keys,
         vcs_sources,
         ssh_key,
+        local_network: Some(local_network),
     })
 }
 
@@ -160,10 +165,29 @@ mod tests {
     use crate::settings::{Change, write};
     use crate::snapshot::SnapshotStore;
     use aurcache_common::settings::Setting;
-    use aurcache_common::worker::{MirrorlistOffer, MirrorlistPreference};
+    use aurcache_common::worker::{
+        JobDescriptor, LocalNetwork, MirrorlistOffer, MirrorlistPreference,
+    };
+    use aurcache_db::packages;
     use aurcache_db::testing::{build, memory_db, package};
     use sea_orm::ActiveValue::Set;
+    use sea_orm::DatabaseConnection;
     use std::collections::BTreeMap;
+
+    /// The descriptor for the build of `pkg`, whose source is not fetched:
+    /// a descriptor does without it.
+    async fn descriptor_of(db: &DatabaseConnection, pkg: &packages::Model) -> JobDescriptor {
+        let build = build(pkg).insert(db).await;
+        let aur = tempfile::tempdir().unwrap();
+        let checkouts = tempfile::tempdir().unwrap();
+        let store = SnapshotStore::with_checkout_root_and_aur_base(
+            checkouts.path().to_path_buf(),
+            aur.path().to_string_lossy().to_string(),
+        );
+        descriptor(db, &store, &build, &MirrorlistPreference::Local)
+            .await
+            .expect("a descriptor")
+    }
 
     /// The `build_flags` of the descriptor for a build of a package storing
     /// `stored`, written as the column is.
@@ -173,18 +197,34 @@ mod tests {
             .with(|row| row.build_flags = Set(stored.parse().expect("build flags")))
             .insert(&db)
             .await;
-        let build = build(&pkg).insert(&db).await;
-        // No source to fetch, which a descriptor does without.
-        let aur = tempfile::tempdir().unwrap();
-        let checkouts = tempfile::tempdir().unwrap();
-        let store = SnapshotStore::with_checkout_root_and_aur_base(
-            checkouts.path().to_path_buf(),
-            aur.path().to_string_lossy().to_string(),
+        descriptor_of(&db, &pkg).await.build_flags
+    }
+
+    /// Every job says whether its build may reach the local network, so that
+    /// a worker can name the setting: an AUR package's may not, unless its
+    /// setting is `on`.
+    #[tokio::test]
+    async fn the_job_says_whether_the_build_may_reach_the_local_network() {
+        let db = memory_db().await;
+        let pkg = package("hello").insert(&db).await;
+        assert_eq!(
+            descriptor_of(&db, &pkg).await.local_network,
+            Some(LocalNetwork::Refused)
         );
-        descriptor(&db, &store, &build, &MirrorlistPreference::Local)
-            .await
-            .expect("a descriptor")
-            .build_flags
+        write(
+            &db,
+            [Change {
+                setting: Setting::BuildLocalNetwork,
+                pkg_id: Some(pkg.id),
+                value: Some("on".to_string()),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            descriptor_of(&db, &pkg).await.local_network,
+            Some(LocalNetwork::Reachable)
+        );
     }
 
     /// A worker on protocol 1 may add no flag of its own, so the descriptor

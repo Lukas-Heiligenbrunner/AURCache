@@ -762,6 +762,7 @@ pub fn job(build_id: i32) -> JobDescriptor {
         timeout_secs: None,
         expected_version: "1.0-1".to_string(),
         ssh_key: None,
+        local_network: None,
     }
 }
 

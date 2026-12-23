@@ -196,6 +196,12 @@ pub struct ExtendedPackage {
     /// unmarked package. A package that something needs again can keep its
     /// mark until the next sweep clears it.
     pub orphaned_at: Option<i64>,
+    /// For a git package: where its repository is, which decides whether
+    /// `build_local_network` at `auto` lets its builds reach the local
+    /// network. `None` for any other source, and for a git package that the
+    /// server has not decided for yet: its builds then resolve the host as
+    /// they start.
+    pub source_host: Option<crate::source::SourceHost>,
 }
 
 /// Request to add several packages in one go.

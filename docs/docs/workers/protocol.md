@@ -162,6 +162,13 @@ what they receive:
      field out for `default`. Only the name is sent; a worker maps it to a
      key through its own configuration, and builds without a key when it
      holds none by that name.
+   - `local_network`, optional: `"reachable"` when the build may reach the
+     local network, from the package's `build_local_network` setting, and
+     `"refused"` when it may not. A value that the worker does not know reads
+     as `"refused"`. A server older than 0.7.0 sends no field. The reference
+     worker then keeps the behaviour of 0.6.0: the build may reach the local
+     network, but not loopback or the worker protocol. A worker without a
+     build network policy can ignore the field.
 3. **Stream the log.** `POST /api/worker/jobs/{build_id}/logs` appends UTF-8
    text to the build's log, as the build prints it.
 4. **Upload the packages.** `POST

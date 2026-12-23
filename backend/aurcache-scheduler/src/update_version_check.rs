@@ -4,7 +4,7 @@ use aurcache_activitylog::events::{Event, RefreshTarget, SourceinfoPurpose};
 use aurcache_db::helpers::builds::latest_successful_version;
 use aurcache_db::lists::JsonList;
 use aurcache_db::packages;
-use aurcache_db::packages::SourceData;
+use aurcache_db::packages::{SourceData, SourceHost};
 use aurcache_db::prelude::Packages;
 use aurcache_utils::constraint::vercmp;
 use aurcache_utils::package::metadata::apply_source_metadata;
@@ -13,7 +13,10 @@ use aurcache_utils::services::Services;
 use aurcache_utils::settings;
 use aurcache_utils::snapshot::Resolved;
 use aurcache_utils::vcs_check::{RoundCache, VcsSync, sync_vcs_sources};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait};
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -176,6 +179,13 @@ async fn check_versions(services: &Services, unreadable: &mut Unreadable) -> any
                 if let Err(e) = store.refresh(&package.source_data).await {
                     check.refresh_failed(RefreshTarget::Git, &e);
                     continue;
+                }
+                // Decided again at each check: a git server can move onto or
+                // off the local network, and a host that does not resolve now
+                // leaves no answer, for the next job to resolve itself.
+                let host = aurcache_utils::source_host::decide(&package.source_data).await;
+                if host != package.source_host {
+                    save_source_host(db, activity, &package, host).await;
                 }
                 // A patch that no longer applies against a new upstream commit
                 // costs this package its tracking this round, not the rest of
@@ -424,13 +434,43 @@ async fn save_package(
     }
 }
 
+/// Record `host` as where `package`'s git repository is, unless the row's
+/// source is no longer the one that `host` was decided for: a restore in
+/// between writes another source and clears the answer.
+async fn save_source_host(
+    db: &DatabaseConnection,
+    activity: &ActivityLog,
+    package: &packages::Model,
+    host: Option<SourceHost>,
+) {
+    let saved = Packages::update_many()
+        .col_expr(packages::Column::SourceHost, Expr::value(host))
+        .filter(packages::Column::Id.eq(package.id))
+        .filter(packages::Column::SourceData.eq(package.source_data.clone()))
+        .exec(db)
+        .await;
+    match saved {
+        Ok(result) if result.rows_affected == 0 => {
+            tracing::debug!(
+                "{}: its source changed during the check; its host is decided at the next one",
+                package.name
+            );
+        }
+        Ok(_) => {}
+        Err(e) => activity.emit(Event::VersionCheckStoreFailed {
+            pkg: package.name.as_str().into(),
+            error: format!("{e:#}"),
+        }),
+    }
+}
+
 #[cfg(test)]
 #[path = "../../aurcache-utils/test_support/git.rs"]
 mod test_git;
 
 #[cfg(test)]
 mod tests {
-    use super::{Unreadable, aur_query_name, check_versions};
+    use super::{Unreadable, aur_query_name, check_versions, save_source_host};
     use aurcache_activitylog::activity_utils::ActivityLog;
     use aurcache_common::build_state::BuildState;
     use aurcache_db::lists::JsonList;
@@ -461,6 +501,49 @@ mod tests {
         .id
     }
 
+    /// The source of a git package from the repository at `remote`, on its
+    /// default branch.
+    fn git_source(remote: &std::path::Path) -> SourceData {
+        let branch = git2::Repository::open(remote)
+            .unwrap()
+            .head()
+            .unwrap()
+            .shorthand()
+            .unwrap()
+            .to_string();
+        SourceData::Git {
+            spec: GitSourceSpec {
+                url: remote.to_string_lossy().to_string(),
+                r#ref: branch,
+                subfolder: String::new(),
+            },
+        }
+    }
+
+    /// The source of a git package from `url`, on `main`.
+    fn git_source_at(url: &str) -> SourceData {
+        SourceData::Git {
+            spec: GitSourceSpec {
+                url: url.to_string(),
+                r#ref: "main".to_string(),
+                subfolder: String::new(),
+            },
+        }
+    }
+
+    /// Services over `db`, with checkouts under `dir` and an AUR that does
+    /// not answer.
+    fn services(db: &DatabaseConnection, dir: &std::path::Path) -> Services {
+        Services {
+            db: db.clone(),
+            store: Arc::new(SnapshotStore::with_checkout_root(dir.join("checkouts"))),
+            // Nothing listens on the discard port.
+            client: Arc::new(AurClient::with_urls("http://127.0.0.1:9/rpc/v5")),
+            repo: Arc::new(Repository::new(dir.join("repo"))),
+            activity: ActivityLog::discarding(),
+        }
+    }
+
     /// The git packages do not depend on the AUR, so an AUR that does not
     /// answer must not cost them their check -- and what was recorded about
     /// the AUR packages stays as it was, rather than reading as removed.
@@ -481,13 +564,6 @@ mod tests {
                 ),
             ],
         );
-        let branch = git2::Repository::open(&remote)
-            .unwrap()
-            .head()
-            .unwrap()
-            .shorthand()
-            .unwrap()
-            .to_string();
 
         let db = aurcache_db::testing::memory_db().await;
         let aur = insert(
@@ -498,28 +574,8 @@ mod tests {
             },
         )
         .await;
-        let git = insert(
-            &db,
-            "demo-git",
-            SourceData::Git {
-                spec: GitSourceSpec {
-                    url: remote.to_string_lossy().to_string(),
-                    r#ref: branch,
-                    subfolder: String::new(),
-                },
-            },
-        )
-        .await;
-        let services = Services {
-            db: db.clone(),
-            store: Arc::new(SnapshotStore::with_checkout_root(
-                dir.path().join("checkouts"),
-            )),
-            // Nothing listens on the discard port.
-            client: Arc::new(AurClient::with_urls("http://127.0.0.1:9/rpc/v5")),
-            repo: Arc::new(Repository::new(dir.path().join("repo"))),
-            activity: ActivityLog::discarding(),
-        };
+        let git = insert(&db, "demo-git", git_source(&remote)).await;
+        let services = services(&db, dir.path());
 
         check_versions(&services, &mut Unreadable::default())
             .await
@@ -533,12 +589,101 @@ mod tests {
             "{:?}",
             git.upstream_version
         );
+        // Recorded for a package added before the server recorded it: a
+        // repository at a local path is on the server itself.
+        assert_eq!(git.source_host, Some(packages::SourceHost::Local));
         let aur = Packages::find_by_id(aur).one(&db).await.unwrap().unwrap();
+        assert_eq!(aur.source_host, None);
         assert_eq!(
             aur.aur_missing, None,
             "an AUR that did not answer said nothing"
         );
         assert_eq!(aur.upstream_version.as_deref(), Some("1.0.0-1"));
+    }
+
+    /// A git package's host is decided again at each check, over the answer
+    /// recorded, and saved even when its `.SRCINFO` cannot be read: a
+    /// repository at a local path is on the server itself.
+    #[tokio::test]
+    async fn a_git_host_is_decided_again_at_each_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let readable = dir.path().join("readable.git");
+        super::test_git::create_repo(
+            &readable,
+            &[
+                (
+                    "PKGBUILD",
+                    "pkgname=readable\npkgver=1.0.0\npkgrel=1\narch=('x86_64')\npackage() {\n  :\n}\n",
+                ),
+                (
+                    ".SRCINFO",
+                    "pkgbase = readable\n\tpkgver = 1.0.0\n\tpkgrel = 1\n\tarch = x86_64\n\npkgname = readable\n",
+                ),
+            ],
+        );
+        let unreadable = dir.path().join("unreadable.git");
+        super::test_git::create_repo(&unreadable, &[("README", "no package here\n")]);
+
+        let db = aurcache_db::testing::memory_db().await;
+        let mut ids = Vec::new();
+        for (name, remote) in [("readable", &readable), ("unreadable", &unreadable)] {
+            let id = insert(&db, name, git_source(remote)).await;
+            packages::ActiveModel {
+                id: Set(id),
+                source_host: Set(Some(packages::SourceHost::Remote)),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+
+        check_versions(&services(&db, dir.path()), &mut Unreadable::default())
+            .await
+            .unwrap();
+
+        for id in ids {
+            let row = Packages::find_by_id(id).one(&db).await.unwrap().unwrap();
+            assert_eq!(
+                row.source_host,
+                Some(packages::SourceHost::Local),
+                "{}",
+                row.name
+            );
+        }
+    }
+
+    /// A source that changed between the read and the write keeps the
+    /// answer that the change left, as a restore leaves it: none.
+    #[tokio::test]
+    async fn a_changed_source_keeps_its_host_undecided() {
+        let db = aurcache_db::testing::memory_db().await;
+        let activity = ActivityLog::discarding();
+        let id = insert(
+            &db,
+            "mine",
+            git_source_at("https://192.168.1.5/me/mine.git"),
+        )
+        .await;
+        let read = Packages::find_by_id(id).one(&db).await.unwrap().unwrap();
+        packages::ActiveModel {
+            id: Set(id),
+            source_data: Set(git_source_at("https://203.0.113.7/them/mine.git")),
+            source_host: Set(None),
+            ..Default::default()
+        }
+        .update(&db)
+        .await
+        .unwrap();
+
+        save_source_host(&db, &activity, &read, Some(packages::SourceHost::Local)).await;
+        let row = Packages::find_by_id(id).one(&db).await.unwrap().unwrap();
+        assert_eq!(row.source_host, None);
+
+        save_source_host(&db, &activity, &row, Some(packages::SourceHost::Remote)).await;
+        let row = Packages::find_by_id(id).one(&db).await.unwrap().unwrap();
+        assert_eq!(row.source_host, Some(packages::SourceHost::Remote));
     }
 
     #[test]

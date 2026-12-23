@@ -543,6 +543,55 @@ async fn overwrite_replaces_the_configuration() {
     );
 }
 
+/// Overwriting a package's source forgets where the old one was: a git
+/// package moved from a LAN host to a public one must not keep the LAN
+/// host's answer, which lets its builds reach the local network.
+#[tokio::test]
+async fn overwrite_forgets_where_the_old_source_was() {
+    let git = |url: &str| SourceData::Git {
+        spec: GitSourceSpec {
+            url: url.to_string(),
+            r#ref: "main".to_string(),
+            subfolder: String::new(),
+        },
+    };
+    let source = aurcache_db::testing::memory_db().await;
+    aurcache_db::testing::package("shared")
+        .source(git("https://203.0.113.7/them/shared.git"))
+        .insert(&source)
+        .await;
+    let bytes = dump_bytes(&source).await;
+
+    let target = aurcache_db::testing::memory_db().await;
+    let id = aurcache_db::testing::package("shared")
+        .source(git("https://192.168.1.5/me/shared.git"))
+        .with(|row| row.source_host = Set(Some(packages::SourceHost::Local)))
+        .insert(&target)
+        .await
+        .id;
+
+    aurcache_utils::restore::write_rows(
+        &target,
+        &test_repo(),
+        &load_dump(&bytes).unwrap(),
+        &RestoreOptions {
+            dry_run: false,
+            on_existing: ExistingPackagePolicy::Overwrite,
+            ..RestoreOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let row = Packages::find_by_id(id)
+        .one(&target)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.source_data, git("https://203.0.113.7/them/shared.git"));
+    assert_eq!(row.source_host, None);
+}
+
 /// Settings come back under the right package, having travelled by name.
 #[tokio::test]
 async fn settings_are_restored_against_the_right_package() {

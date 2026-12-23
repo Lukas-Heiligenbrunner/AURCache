@@ -15,6 +15,7 @@ use crate::setting_editor::{
     use_setting_mutations,
 };
 use aurcache_client::{ApplicationSettings, SchedulePreview, Setting, SettingSource, Timezone};
+use aurcache_common::settings::LocalNetworkMode;
 use dioxus::prelude::*;
 
 #[component]
@@ -183,6 +184,15 @@ fn SettingsSections(
                 editor: Editor::Text { placeholder: "default".to_string(), wide: false },
                 save,
             }
+            SettingRow {
+                setting: Setting::BuildLocalNetwork,
+                label: "Local network",
+                description: "Whether builds may reach the local network past the chroot worker's build network policy. auto lets the builds of a package from a git repository on the local network through, on lets every build through, off none. A package's own setting overrides this.",
+                value: settings.build_local_network.value.as_str().to_string(),
+                source: settings.build_local_network.source,
+                editor: Editor::Choice { options: LocalNetworkMode::ALL.map(LocalNetworkMode::as_str).to_vec() },
+                save,
+            }
         }
 
         ApiAccessSection {}
@@ -226,12 +236,16 @@ enum Editor {
         placeholder: String,
     },
     Toggle,
+    /// One of a fixed set of values, saved as soon as it is picked.
+    Choice {
+        options: Vec<&'static str>,
+    },
 }
 
 impl Editor {
     fn layout(&self) -> RowLayout {
         match self {
-            Self::Toggle => RowLayout::Beside,
+            Self::Toggle | Self::Choice { .. } => RowLayout::Beside,
             Self::Text { wide: true, .. } => RowLayout::Below,
             Self::Text { wide: false, .. } | Self::Schedule { .. } => RowLayout::BesideWhenRoom,
         }
@@ -418,6 +432,26 @@ fn SettingRow(
                     },
                     Editor::Text { placeholder, wide } => rsx! {
                         TextField { setting, draft, placeholder, wide, locked, save }
+                    },
+                    Editor::Choice { options } => rsx! {
+                        select {
+                            class: "select select-bordered select-sm w-32",
+                            disabled: locked,
+                            onchange: move |e: FormEvent| {
+                                let value = e.value();
+                                let mut draft = draft;
+                                draft.with_mut(|draft| draft.edit(value.clone()));
+                                save.call(SettingEdit::set(setting, value).editing(draft));
+                            },
+                            for option in options {
+                                option {
+                                    key: "{option}",
+                                    value: option,
+                                    selected: draft().text() == option,
+                                    "{option}"
+                                }
+                            }
+                        }
                     },
                     Editor::Schedule { placeholder } => rsx! {
                         // The field's width, so the note under it wraps rather than
@@ -1072,6 +1106,15 @@ mod tests {
         let toggle = row(SettingSource::Global, Editor::Toggle);
         assert!(toggle.contains("toggle"), "{toggle}");
         assert!(toggle.contains(r#"type="checkbox""#), "{toggle}");
+
+        let choice = row(
+            SettingSource::Global,
+            Editor::Choice {
+                options: vec!["auto", "on", "off"],
+            },
+        );
+        assert!(choice.contains("<select"), "{choice}");
+        assert!(choice.contains(r#"value="off""#), "{choice}");
     }
 
     /// Each answer reads as itself, and only a refused value as an error.
