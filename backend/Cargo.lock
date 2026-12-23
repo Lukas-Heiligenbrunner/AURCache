@@ -744,6 +744,7 @@ dependencies = [
  "rocket_async_compression",
  "rocket_oauth2",
  "rust-embed",
+ "rustls",
  "sea-orm",
  "serde",
  "serde_json",

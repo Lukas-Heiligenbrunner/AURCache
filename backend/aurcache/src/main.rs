@@ -29,6 +29,8 @@ mod startup;
 
 #[tokio::main]
 async fn main() {
+    // Before any task can make a TLS configuration.
+    aurcache_api::tls::install_provider();
     _ = dotenv();
     init_logger();
     // Before anything else: a listener address that does not parse is a
