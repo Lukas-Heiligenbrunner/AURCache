@@ -86,9 +86,13 @@ that runs `git ls-remote` while being sourced. An unpatched source that ships a
 `.SRCINFO` is not affected, since the server reads that instead. A native
 install uses whatever the host has.
 
+## More directories to protect {#protected-directories}
+
 `AURCACHE_PROTECTED_DIR` names further directories to keep unreadable
-(colon-separated). It adds to the list above rather than replacing it. In the
-container images these must be closed to other users too. Naming `/`, or a
-path that resolves to it, refuses every parse: a parse that can read nothing
-cannot run. Don't put an inline comment after it in an environment file:
-systemd keeps it as part of the value.
+(colon-separated). It adds to what the list at the top of this page keeps
+unreadable rather than replacing it. In the container images these must be
+closed to other users too. An entry that is `/`, or a path that resolves to it,
+protects nothing: a parse that can read nothing cannot run. The server ignores
+it and logs a warning. List the directories to protect instead. Don't put an
+inline comment after it in an environment file: systemd keeps it as part of the
+value.

@@ -4,6 +4,7 @@ pub mod collation;
 pub mod dbtype;
 pub mod files;
 pub mod operations;
+pub mod sqlstate;
 pub mod time;
 pub mod txn;
 pub mod worker_jobs;

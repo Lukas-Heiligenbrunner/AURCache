@@ -107,8 +107,8 @@ struct Request {
 
 /// Why a build was not run.
 enum Failure {
-    /// The protected-path list cannot be read, names a path under a
-    /// directory that does not exist, or protects `/`.
+    /// The protected-path list cannot be read, or names a path under a
+    /// directory that does not exist.
     BadPolicy(String),
     /// Landlock could not be applied in full.
     Unconfined(String),
@@ -176,6 +176,8 @@ pub fn capabilities(args: impl Iterator<Item = OsString>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // No warning about `/` in the list here: the worker drops this stderr
+    // when the answer comes, and each build warns in its own log.
     let sockets = agent_sockets(
         resolve_unix_supported(),
         &protected_paths(Path::new(PROTECTED_PATHS_FILE)),
@@ -212,8 +214,10 @@ enum AgentSockets {
     KernelCannot,
     /// There is no list, or it lists nothing: nothing is protected.
     NothingProtected,
-    /// The list cannot be read, names a path under a missing directory, or
-    /// protects `/`: every build is refused.
+    /// The list names only `/`, which is ignored: nothing is protected.
+    OnlyRoot,
+    /// The list cannot be read, or names a path under a missing directory:
+    /// every build is refused.
     BadPolicy(String),
     /// The list does not protect the agents' directory.
     AgentsUnprotected(PathBuf),
@@ -222,15 +226,11 @@ enum AgentSockets {
 /// The [`AgentSockets`] for `agents`, from whether this kernel can restrict
 /// UNIX sockets (`kernel_can`) and the protected-path list as it was read,
 /// or why it could not be.
-fn agent_sockets(
-    kernel_can: bool,
-    protected: &Result<Vec<PathBuf>, String>,
-    agents: &Path,
-) -> AgentSockets {
+fn agent_sockets(kernel_can: bool, policy: &Result<Policy, String>, agents: &Path) -> AgentSockets {
     // A policy every build is refused under first: it is the gap that
     // matters most, whatever the kernel.
-    let protected = match protected {
-        Ok(protected) => protected,
+    let (protected, roots) = match policy {
+        Ok(Policy { protected, roots }) => (protected, roots),
         Err(e) => return AgentSockets::BadPolicy(e.clone()),
     };
     if let Err(e) = check_parents(protected) {
@@ -238,6 +238,9 @@ fn agent_sockets(
     }
     if !kernel_can {
         return AgentSockets::KernelCannot;
+    }
+    if protected.is_empty() && !roots.is_empty() {
+        return AgentSockets::OnlyRoot;
     }
     if protected.is_empty() {
         return AgentSockets::NothingProtected;
@@ -278,6 +281,12 @@ fn capability_line(sockets: &AgentSockets) -> String {
             "no policy ({PROTECTED_PATHS_FILE} is missing or lists nothing, so builds \
              are not kept from any path)"
         ),
+        AgentSockets::OnlyRoot => format!(
+            "no policy ({PROTECTED_PATHS_FILE} names only `/`, which protects nothing and is \
+             ignored, so builds are not kept from any path; list the directories to protect, \
+             see {}/setup/native#aurcache-build-the-patched-makechrootpkg)",
+            crate::DOCS_URL
+        ),
         AgentSockets::AgentsUnprotected(agents) => format!(
             "policy misses the agents ({PROTECTED_PATHS_FILE} lists neither {} nor a \
              directory above it, where it really is; add it, and create it if it is missing)",
@@ -289,7 +298,16 @@ fn capability_line(sockets: &AgentSockets) -> String {
 
 /// Confine this process and exec the program; returns only on failure.
 fn run(request: &Request) -> Result<Infallible, Failure> {
-    let protected = protected_paths(Path::new(PROTECTED_PATHS_FILE)).map_err(Failure::BadPolicy)?;
+    let file = Path::new(PROTECTED_PATHS_FILE);
+    let Policy { protected, roots } = protected_paths(file).map_err(Failure::BadPolicy)?;
+    crate::warn_about_roots(
+        &roots,
+        &format!("the protected-path list {}", file.display()),
+        &format!(
+            "{}/setup/native#aurcache-build-the-patched-makechrootpkg",
+            crate::DOCS_URL
+        ),
+    );
     check_parents(&protected).map_err(Failure::BadPolicy)?;
     let read = if protected.is_empty() {
         Vec::new()
@@ -416,8 +434,8 @@ fn resolve_unix_supported() -> bool {
 /// readable while looking exactly like a confined build.
 ///
 /// Each listed path is protected where it really is, whether or not it exists
-/// yet, and one that really is `/` is an error ([`crate::exclusions`]).
-fn protected_paths(file: &Path) -> Result<Vec<PathBuf>, String> {
+/// yet. One that really is `/` is left out ([`crate::without_root`]).
+fn protected_paths(file: &Path) -> Result<Policy, String> {
     let contents = match read_policy(file) {
         Ok(contents) => contents,
         // Missing only when there is nothing by its name: a symlink to nothing,
@@ -426,7 +444,7 @@ fn protected_paths(file: &Path) -> Result<Vec<PathBuf>, String> {
             return Err(Unreadable::Dangling.refusal(file));
         }
         Err(Unreadable::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
+            return Ok(Policy::default());
         }
         Err(unreadable) => return Err(unreadable.refusal(file)),
     };
@@ -442,15 +460,21 @@ fn protected_paths(file: &Path) -> Result<Vec<PathBuf>, String> {
         .filter(|line| !line.is_empty())
         .map(PathBuf::from)
         .collect();
-    crate::exclusions(&listed).map_err(|root| {
-        format!(
-            "{}, in the protected-path list {}, is the whole filesystem, and a build that \
-             can read nothing cannot run; refusing to build: list the directories to protect \
-             instead",
-            root.display(),
-            file.display()
-        )
+    let crate::WithoutRoot { kept, roots } = crate::without_root(listed);
+    Ok(Policy {
+        protected: crate::with_real_paths(kept),
+        roots,
     })
+}
+
+/// The protected-path list, as read.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Policy {
+    /// The paths to keep unreadable, each where it really is.
+    protected: Vec<PathBuf>,
+    /// The listed paths that really are `/`, as written: they protect
+    /// nothing.
+    roots: Vec<PathBuf>,
 }
 
 /// The most a protected-path list may hold: far more than any list of paths
@@ -710,8 +734,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("worker/agent")).unwrap();
         let agents = dir.join("worker/agent");
-        let policy = |paths: &[&str]| -> Result<Vec<PathBuf>, String> {
-            Ok(paths.iter().map(|path| dir.join(path)).collect())
+        let policy = |paths: &[&str]| -> Result<Policy, String> {
+            Ok(Policy {
+                protected: paths.iter().map(|path| dir.join(path)).collect(),
+                roots: Vec::new(),
+            })
         };
 
         for protecting in [
@@ -775,8 +802,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A list protecting `/` refuses every build, which the sandbox answers
-    /// as a bad policy, whatever the kernel.
+    /// A list that protects only `/` protects nothing, whatever the kernel,
+    /// and the answer says so.
     #[test]
     fn a_root_policy_protects_no_agents() {
         let dir = std::env::temp_dir().join(format!(
@@ -789,11 +816,13 @@ mod tests {
         std::fs::write(&file, "/\n").unwrap();
 
         let protected = protected_paths(&file);
-        for kernel_can in [true, false] {
-            let sockets = agent_sockets(kernel_can, &protected, &dir.join("worker/agent"));
-            assert!(matches!(sockets, AgentSockets::BadPolicy(_)));
-            assert!(capability_line(&sockets).starts_with("no-resolve-unix: bad policy (/, in"));
-        }
+        assert_eq!(
+            agent_sockets(true, &protected, &dir.join("worker/agent")),
+            AgentSockets::OnlyRoot
+        );
+        let line = capability_line(&AgentSockets::OnlyRoot);
+        assert!(line.contains("names only `/`"), "{line}");
+        assert!(line.contains("list the directories to protect"), "{line}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -851,6 +880,7 @@ mod tests {
         for (sockets, reason) in [
             (AgentSockets::KernelCannot, "kernel"),
             (AgentSockets::NothingProtected, "no policy"),
+            (AgentSockets::OnlyRoot, "no policy"),
             (AgentSockets::BadPolicy("typo".into()), "bad policy"),
             (
                 AgentSockets::AgentsUnprotected(PathBuf::from("/srv/agent")),
@@ -962,7 +992,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            protected_paths(&file).unwrap(),
+            protected_paths(&file).unwrap().protected,
             vec![
                 PathBuf::from("/var/lib/aurcache-worker/ssh"),
                 PathBuf::from("/etc/aurcache/identity"),
@@ -989,7 +1019,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            protected_paths(&file).unwrap(),
+            protected_paths(&file).unwrap().protected,
             vec![
                 PathBuf::from("/var/lib/aurcache-worker/ssh"),
                 PathBuf::from("/etc/aurcache/identity"),
@@ -1013,7 +1043,7 @@ mod tests {
         let file = dir.join("list");
         std::fs::write(&file, format!("{}\n", dir.join("secret/key").display())).unwrap();
 
-        let protected = protected_paths(&file).unwrap();
+        let protected = protected_paths(&file).unwrap().protected;
         assert_eq!(
             protected,
             vec![std::fs::canonicalize(stamped.join("key")).unwrap()]
@@ -1036,7 +1066,7 @@ mod tests {
         let file = dir.join("list");
         std::fs::write(&file, format!("{}\n", dir.join("alias/identity").display())).unwrap();
 
-        let protected = protected_paths(&file).unwrap();
+        let protected = protected_paths(&file).unwrap().protected;
         assert!(check_parents(&protected).is_ok(), "{protected:?}");
         assert_eq!(
             protected,
@@ -1072,7 +1102,7 @@ mod tests {
         )
         .unwrap();
 
-        let protected = protected_paths(&file).unwrap();
+        let protected = protected_paths(&file).unwrap().protected;
         assert!(check_parents(&protected).is_ok(), "{protected:?}");
         assert_eq!(
             protected,
@@ -1088,13 +1118,13 @@ mod tests {
             format!("{}\n", dir.join("w/ssh/id_ed25519").display()),
         )
         .unwrap();
-        assert!(check_parents(&protected_paths(&file).unwrap()).is_err());
+        assert!(check_parents(&protected_paths(&file).unwrap().protected).is_err());
 
         // A `..` after a missing part: `gone/..` is `w` once `gone` exists.
         std::fs::create_dir_all(dir.join("w/store")).unwrap();
         std::os::unix::fs::symlink("gone/../store/key", dir.join("w/k")).unwrap();
         std::fs::write(&file, format!("{}\n", dir.join("w/k").display())).unwrap();
-        let protected = protected_paths(&file).unwrap();
+        let protected = protected_paths(&file).unwrap().protected;
         assert!(check_parents(&protected).is_ok(), "{protected:?}");
         assert_eq!(
             protected,
@@ -1107,11 +1137,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A listed path that really is `/` refuses the build: protecting it
-    /// cannot mean anything a build can run under, and the walk would
-    /// otherwise ignore it without a word.
+    /// A listed path that really is `/` is left out, and the rest of the list
+    /// still holds: protecting `/` cannot mean anything a build can run under.
     #[test]
-    fn protecting_the_root_refuses() {
+    fn protecting_the_root_is_ignored() {
         let dir =
             std::env::temp_dir().join(format!("aurcache-sandbox-test-root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1123,13 +1152,14 @@ mod tests {
         for listed in ["/", "//", "/.", "/usr/..", root.to_str().unwrap()] {
             std::fs::write(&file, format!("/etc/aurcache/identity\n{listed}\n")).unwrap();
             assert_eq!(
-                protected_paths(&file).unwrap_err(),
-                format!(
-                    "{listed}, in the protected-path list {}, is the whole filesystem, and a \
-                     build that can read nothing cannot run; refusing to build: list the \
-                     directories to protect instead",
-                    file.display()
-                )
+                protected_paths(&file),
+                Ok(Policy {
+                    protected: crate::with_real_paths(vec![PathBuf::from(
+                        "/etc/aurcache/identity"
+                    )]),
+                    roots: vec![PathBuf::from(listed)],
+                }),
+                "{listed}"
             );
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -1141,7 +1171,7 @@ mod tests {
     fn a_missing_protected_list_protects_nothing() {
         assert_eq!(
             protected_paths(Path::new("/nonexistent/aurcache/list")),
-            Ok(Vec::new())
+            Ok(Policy::default())
         );
     }
 
