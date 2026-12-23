@@ -9,12 +9,18 @@ mod parser;
 
 pub use parser::{ByteSize, ParseSetting, Seconds, SshKeyName};
 
+use crate::env_warning;
+use aurcache_common::server_env::Var;
 use aurcache_common::settings::{
     ApplicationSettings, Scope, Setting, SettingSource, SettingsEntry, SettingsMeta,
 };
-use aurcache_db::settings;
-use sea_orm::{ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use aurcache_db::{packages, settings};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult, JoinType,
+    QueryFilter, QuerySelect, RelationTrait,
+};
 use std::collections::HashMap;
+use std::fmt;
 use std::marker::PhantomData;
 
 /// A setting, and the type its value is read as.
@@ -104,8 +110,20 @@ fn env_value(setting: Setting) -> Option<String> {
 /// them.
 struct Stored {
     pkg_id: Option<i32>,
+    /// The package's name, read with its values: `None` when it has none.
+    pkgbase: Option<String>,
     package: HashMap<String, String>,
     global: HashMap<String, String>,
+}
+
+/// A stored value, and the name of the package that it is for.
+#[derive(FromQueryResult)]
+struct StoredRow {
+    key: String,
+    value: Option<String>,
+    pkg_id: i32,
+    /// `None` for a server-wide value.
+    pkgbase: Option<String>,
 }
 
 impl Stored {
@@ -127,6 +145,7 @@ impl Stored {
     fn nothing(pkg_id: Option<i32>) -> Self {
         Self {
             pkg_id,
+            pkgbase: None,
             package: HashMap::new(),
             global: HashMap::new(),
         }
@@ -141,15 +160,29 @@ impl Stored {
     ) -> Result<Self, sea_orm::DbErr> {
         let scopes = std::iter::once(settings::scope(None))
             .chain(pkg_id.map(|id| settings::scope(Some(id))));
-        let mut query = settings::Entity::find().filter(settings::Column::PkgId.is_in(scopes));
+        // The package's name comes with its rows, for the warning about a
+        // value that does not parse.
+        let mut query = settings::Entity::find()
+            .select_only()
+            .columns([
+                settings::Column::Key,
+                settings::Column::Value,
+                settings::Column::PkgId,
+            ])
+            .column_as(packages::Column::Name, "pkgbase")
+            .join(JoinType::LeftJoin, settings::Relation::Package.def())
+            .filter(settings::Column::PkgId.is_in(scopes));
         if let Some(setting) = setting {
             query = query.filter(settings::Column::Key.eq(setting.meta().key));
         }
         let mut stored = Self::nothing(pkg_id);
-        for row in query.all(db).await? {
+        for row in query.into_model::<StoredRow>().all(db).await? {
             let Some(value) = row.value else { continue };
             match settings::package_of(row.pkg_id) {
-                Some(_) => stored.package.insert(row.key, value),
+                Some(_) => {
+                    stored.pkgbase = row.pkgbase;
+                    stored.package.insert(row.key, value)
+                }
                 None => stored.global.insert(row.key, value),
             };
         }
@@ -171,12 +204,15 @@ fn resolve_with_env<T: ParseSetting>(
 ) -> SettingsEntry<T> {
     let setting = key.setting.meta();
 
-    let parse_or_default = |val: &str, context: &str| -> T {
-        T::parse_setting(val).unwrap_or_else(|e| {
-            tracing::warn!(
-                "Failed to parse {context}: {e}. Using default '{}'.",
-                setting.default
-            );
+    let parse_or_default = |value: &str, origin: Origin<'_>| -> T {
+        T::parse_setting(value).unwrap_or_else(|expected| {
+            let warning = Unparsed {
+                setting: key.setting,
+                origin,
+                value,
+                expected: &expected,
+            };
+            tracing::warn!("{warning}");
             parse_default(&setting)
         })
     };
@@ -188,8 +224,13 @@ fn resolve_with_env<T: ParseSetting>(
         && setting.scope == Scope::Package
         && let Some(v) = stored.package.get(setting.key)
     {
+        let origin = match &stored.pkgbase {
+            Some(pkgbase) => Origin::Package { pkgbase },
+            // Only a package that is gone has no name.
+            None => Origin::DeletedPackage { pkg_id: pid },
+        };
         return SettingsEntry {
-            value: parse_or_default(v, &format!("pkg setting {} pkg={pid}", setting.key)),
+            value: parse_or_default(v, origin),
             source: SettingSource::Package,
         };
     }
@@ -199,7 +240,7 @@ fn resolve_with_env<T: ParseSetting>(
         && let Some(env_value) = env
     {
         return SettingsEntry {
-            value: parse_or_default(&env_value, &format!("ENV {env_name}")),
+            value: parse_or_default(&env_value, Origin::Env(Var(env_name))),
             source: SettingSource::Env,
         };
     }
@@ -207,7 +248,7 @@ fn resolve_with_env<T: ParseSetting>(
     // 3. The value set for the server.
     if let Some(v) = stored.global.get(setting.key) {
         return SettingsEntry {
-            value: parse_or_default(v, &format!("global setting {}", setting.key)),
+            value: parse_or_default(v, Origin::Server),
             source: SettingSource::Global,
         };
     }
@@ -216,6 +257,72 @@ fn resolve_with_env<T: ParseSetting>(
     SettingsEntry {
         value: parse_default(&setting),
         source: SettingSource::Default,
+    }
+}
+
+/// Where a value that does not parse came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin<'a> {
+    /// The value set for the package named `pkgbase`.
+    Package { pkgbase: &'a str },
+    /// The value left by the package `pkg_id`, which no longer exists.
+    DeletedPackage { pkg_id: i32 },
+    /// The setting's environment variable.
+    Env(Var),
+    /// The value set for the server.
+    Server,
+}
+
+/// A value of `setting` that does not parse, so the server uses the setting's
+/// built-in default instead. Shown, it says how to fix it where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unparsed<'a> {
+    setting: Setting,
+    origin: Origin<'a>,
+    value: &'a str,
+    /// What would parse, from [`ParseSetting::parse_setting`].
+    expected: &'a str,
+}
+
+impl fmt::Display for Unparsed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            setting,
+            origin,
+            value,
+            expected,
+        } = *self;
+        let SettingsMeta { key, default, .. } = setting.meta();
+        let consequence = format!("{expected}. The server uses the built-in default, {default}.");
+        match origin {
+            Origin::Env(var) => write!(
+                f,
+                "{}",
+                env_warning::Unparsed {
+                    var,
+                    value,
+                    expected,
+                    default,
+                }
+            ),
+            Origin::Package { pkgbase } => write!(
+                f,
+                "The {key} of package {pkgbase} is {value:?}: {consequence} Change or reset it \
+                 in the Build config of {pkgbase}."
+            ),
+            Origin::DeletedPackage { pkg_id } => write!(
+                f,
+                "The {key} stored for the deleted package #{pkg_id} is {value:?}: {consequence} \
+                 The value is harmless, because nothing builds that package any more."
+            ),
+            Origin::Server => {
+                write!(f, "The server's {key} is {value:?}: {consequence} ")?;
+                match setting.page() {
+                    Some(page) => write!(f, "Change or reset it on the {} page.", page.title()),
+                    None => write!(f, "Reset it with `aurcli raw DELETE /settings/{key}`."),
+                }
+            }
+        }
     }
 }
 
@@ -371,10 +478,15 @@ pub async fn write<C: sea_orm::ConnectionTrait>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Change, get, key, write};
+    use super::{
+        ByteSize, Change, Origin, ParseSetting, Seconds, Stored, Unparsed, get, key, write,
+    };
+    use aurcache_common::build_state::BuildState;
+    use aurcache_common::server_env::Var;
     use aurcache_common::settings::{Setting, SettingSource};
     use aurcache_db::migration::Migrator;
-    use sea_orm::{Database, DatabaseConnection};
+    use aurcache_db::packages::{self, SourceData};
+    use sea_orm::{ActiveModelTrait, Database, DatabaseConnection, Set};
     use sea_orm_migration::MigratorTrait;
 
     async fn db() -> DatabaseConnection {
@@ -650,5 +762,145 @@ mod tests {
             super::all(&db, Some(1)).await.unwrap().build_ssh_key.value,
             "default"
         );
+    }
+
+    /// The warning for `value` of `setting` from `origin`, with what its type
+    /// says it expected.
+    fn warning<T: ParseSetting>(setting: Setting, origin: Origin<'_>, value: &str) -> String {
+        let expected = T::parse_setting(value)
+            .err()
+            .expect("a value that does not parse");
+        Unparsed {
+            setting,
+            origin,
+            value,
+            expected: &expected,
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn an_environment_value_is_fixed_in_the_environment() {
+        assert_eq!(
+            warning::<Seconds>(
+                Setting::JobTimeout,
+                Origin::Env(Var("JOB_TIMEOUT")),
+                "an hour"
+            ),
+            "JOB_TIMEOUT is \"an hour\": expected a duration above zero such as 1h. The server \
+             uses the built-in default, 1h. Set JOB_TIMEOUT to a valid value, or unset it."
+        );
+    }
+
+    /// Named by its pkgbase: no page shows a package's id.
+    #[test]
+    fn a_package_value_is_fixed_in_the_packages_build_config() {
+        assert_eq!(
+            warning::<Seconds>(Setting::JobTimeout, Origin::Package { pkgbase: "foo" }, "0"),
+            "The job_timeout of package foo is \"0\": expected a duration above zero such as \
+             1h. The server uses the built-in default, 1h. Change or reset it in the Build config \
+             of foo."
+        );
+    }
+
+    /// No page shows a package's id, so the warning does not send the
+    /// operator to one.
+    #[test]
+    fn a_value_of_a_deleted_package_is_harmless() {
+        assert_eq!(
+            warning::<Seconds>(
+                Setting::JobTimeout,
+                Origin::DeletedPackage { pkg_id: 7 },
+                "0"
+            ),
+            "The job_timeout stored for the deleted package #7 is \"0\": expected a duration \
+             above zero such as 1h. The server uses the built-in default, 1h. The value is \
+             harmless, because nothing builds that package any more."
+        );
+    }
+
+    #[test]
+    fn a_server_value_is_fixed_on_the_settings_page() {
+        assert_eq!(
+            warning::<ByteSize>(Setting::MaxArtifactSize, Origin::Server, "40 gigs"),
+            "The server's max_artifact_size is \"40 gigs\": expected a size above zero such as \
+             20G. The server uses the built-in default, 20G. Change or reset it on the Settings \
+             page."
+        );
+    }
+
+    /// No page shows the server's value of this one, so only the API can
+    /// reset it.
+    #[test]
+    fn a_server_value_that_no_page_shows_is_reset_through_the_cli() {
+        assert_eq!(
+            warning::<bool>(Setting::PersistentBuilddir, Origin::Server, "sometimes"),
+            "The server's persistent_builddir is \"sometimes\": expected true or false (or \
+             yes/no, on/off, 1/0). The server uses the built-in default, false. Reset it with \
+             `aurcli raw DELETE /settings/persistent_builddir`."
+        );
+    }
+
+    #[test]
+    fn a_local_network_value_names_the_three_choices() {
+        use aurcache_common::settings::LocalNetworkMode;
+        assert_eq!(
+            warning::<LocalNetworkMode>(Setting::BuildLocalNetwork, Origin::Server, "yes"),
+            "The server's build_local_network is \"yes\": expected auto, on or off. The server \
+             uses the built-in default, auto. Change or reset it on the Settings page."
+        );
+    }
+
+    /// The package's name comes with its values, for the warning to name it.
+    #[tokio::test]
+    async fn a_package_value_is_read_with_the_packages_name() {
+        let db = db().await;
+        let pkg_id = packages::ActiveModel {
+            name: Set("foo".to_string()),
+            status: Set(BuildState::Successful),
+            out_of_date: Set(false),
+            build_flags: Set(Default::default()),
+            platforms: Set("x86_64".parse().unwrap()),
+            source_data: Set(SourceData::Aur {
+                name: "foo".to_string(),
+            }),
+            directly_requested: Set(true),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .unwrap()
+        .id;
+        write(
+            &db,
+            [
+                Change {
+                    setting: Setting::JobTimeout,
+                    pkg_id: Some(pkg_id),
+                    value: Some("0".to_string()),
+                },
+                Change {
+                    setting: Setting::JobTimeout,
+                    pkg_id: None,
+                    value: Some("2h".to_string()),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let stored = Stored::one(&db, Setting::JobTimeout, Some(pkg_id))
+            .await
+            .unwrap();
+        assert_eq!(stored.pkgbase.as_deref(), Some("foo"));
+        assert_eq!(
+            stored.package.get("job_timeout").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            stored.global.get("job_timeout").map(String::as_str),
+            Some("2h")
+        );
+        let server = Stored::one(&db, Setting::JobTimeout, None).await.unwrap();
+        assert_eq!(server.pkgbase, None);
     }
 }

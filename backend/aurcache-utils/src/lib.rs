@@ -8,6 +8,7 @@ pub mod cancel;
 /// Dependency version constraints: parsing, merging and comparing them.
 pub mod constraint;
 pub mod dump;
+pub mod env_warning;
 /// Git checkouts, and what a remote ref points at.
 pub mod git;
 pub mod job_config;
