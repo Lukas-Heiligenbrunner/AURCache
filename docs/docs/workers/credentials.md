@@ -229,17 +229,24 @@ answers `no-resolve-unix:` and its reason instead on an older kernel, and
 also when:
 
 - `/etc/aurcache/sandbox-protected` exists and:
-  - the build user cannot read it, as at `0600 root`;
-  - it is anything but a regular file;
-  - it is, or is reached through, a symlink to nothing;
-  - it is larger than 1 MiB;
-  - or it names a path under a directory that does not exist.
+  - it is a FIFO or a device other than `/dev/null`, and the build user can
+    open it;
+  - it is larger than 1 MiB, and the build user can open it;
+  - it names a path under a directory that does not exist;
+  - or reading it fails with an error that can pass, such as an I/O error or
+    too many open files. Retry, or fix the file system.
 
-  No build starts at all then, not only those naming a key. Keep the file
-  readable by everyone: it lists paths, not secrets.
-- that file is missing or lists nothing, so builds are kept from no path, or
-  it does not protect the agents' directory, `<WORKER_DATA_DIR>/agent`, where
-  it really is: listing it, or a directory above where it really is, does.
+  No build starts at all then, not only those naming a key.
+- that file is missing, lists nothing or is a symlink to `/dev/null`, so
+  builds are kept from no path.
+  The same applies when the build user cannot open or read it (as at `0600
+  root`), when it is a directory, a socket or not UTF-8, when it is, or is
+  reached through, a symlink to nothing or a symlink loop, and when a file is
+  on the way to it. Builds run then, and each build log has a warning. Keep
+  the file readable by everyone: it lists paths, not secrets.
+- that file does not protect the agents' directory, `<WORKER_DATA_DIR>/agent`,
+  where it really is: listing it, or a directory above where it really is,
+  does.
 
 The log says which. When the sandbox could not be asked, it gives how the
 question failed and what was printed: an `aurcache-sandbox` too old to know
@@ -264,9 +271,11 @@ The check is made when a build starts, not while builds run: a change takes
 effect for the builds that start after it. A build already under way is not
 checked again, and its PKGBUILD code outside the chroot runs under the policy
 as it reads by then, which may leave the agents within its reach until the
-next build start stops them. A fetch that needs the key after its agent is
-stopped fails, and the worker's log says why the agents were stopped. Change
-the policy or the sandbox with no builds running.
+next build start stops them. A policy file that the build user can no longer
+read protects nothing then, as does one deleted, masked or emptied. A fetch
+that needs the key after its agent is stopped fails, and the worker's log says
+why the agents were stopped. Change the policy or the sandbox with no builds
+running, or restart the worker after a change.
 :::
 
 ## Host keys

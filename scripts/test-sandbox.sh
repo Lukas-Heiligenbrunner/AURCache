@@ -41,8 +41,9 @@
 # sandbox leaves sockets alone, and those checks are reported as skipped.
 # The worker holds named keys only where the sandbox, asked as the build user,
 # says it would refuse them: with the policy at 0600 root, which the build
-# user cannot read, it must answer `bad policy`, so the worker would hold no
-# named key.
+# user cannot read, it must answer `no policy`, so the worker would hold no
+# named key. With the policy masked by a link to /dev/null, it must answer
+# as for no list.
 #
 # Of the worker-like binds the build is given, the containers before it must
 # get only the job's package cache; stock makechrootpkg's upgrade gets them all.
@@ -51,7 +52,9 @@
 # code runs, and in the server's parse, tries a listener on the loopback CID.
 #
 # Last, with the protected-path list unreadable to the build user, the
-# sandbox must refuse the build outright rather than read it as no list.
+# sandbox must build as with no list, and say so in the build log. Masked
+# by a link to /dev/null, the list is no list, and the build log has no
+# warning.
 #
 # Usage: scripts/test-sandbox.sh [--keep]
 set -euo pipefail
@@ -462,9 +465,9 @@ echo "dotdot_capabilities=$(sudo -u builder aurcache-sandbox --capabilities \
 
 if [[ $mode == confined ]]; then
     # The policy where the build user cannot read it: the sandbox reads it as
-    # that user, and must refuse the build before any of its code runs rather
-    # than take it for a policy that protects nothing. Asked as that user
-    # whether it keeps builds from the agents, it must answer `bad policy`.
+    # that user, and must build as with no list, with a warning in the build
+    # log. Asked as that user whether it keeps builds from the agents, it must
+    # answer `no policy`.
     chmod 600 /etc/aurcache/sandbox-protected
     echo "unreadable_capabilities=$(capabilities)"
     mkdir -p /job/pkg2 && cp /fixture/PKGBUILD /job/pkg2/PKGBUILD && chown -R builder: /job/pkg2
@@ -473,10 +476,27 @@ if [[ $mode == confined ]]; then
         -- --nocheck >/tmp/build2.log 2>&1
     rc=$?
     echo "unreadable_build=$( ((rc)) && echo failed || echo built)"
-    echo "unreadable_refusal=$(grep -q 'cannot read the protected-path list' /tmp/build2.log &&
-        echo refused || echo missing)"
-    echo "unreadable_ssh=$([ -s /job/pkg2/stolen-ssh ] && echo read || echo blocked)"
+    echo "unreadable_warning=$(grep -q \
+        'WARNING: cannot read /etc/aurcache/sandbox-protected (.*), so builds can read every path and connect to every UNIX socket' \
+        /tmp/build2.log && echo warned || echo missing)"
     chmod 644 /etc/aurcache/sandbox-protected
+
+    # The policy masked by a link to /dev/null: no list, as for a missing
+    # file, and not a device that the sandbox refuses. A build runs, with no
+    # warning.
+    mv /etc/aurcache/sandbox-protected /etc/aurcache/sandbox-protected.kept
+    ln -s /dev/null /etc/aurcache/sandbox-protected
+    echo "masked_capabilities=$(capabilities)"
+    mkdir -p /job/pkg3 && cp /fixture/PKGBUILD /job/pkg3/PKGBUILD && chown -R builder: /job/pkg3
+    cd /job/pkg3
+    sudo -u builder env SRCDEST=/job/srcdest "${confs[@]}" "${build[@]}" -c -r /chroot -l job3 \
+        -- --nocheck >/tmp/build3.log 2>&1
+    rc=$?
+    echo "masked_build=$( ((rc)) && echo failed || echo built)"
+    echo "masked_warning=$(grep -q 'aurcache-sandbox: WARNING: .*sandbox-protected' /tmp/build3.log &&
+        echo warned || echo none)"
+    rm /etc/aurcache/sandbox-protected
+    mv /etc/aurcache/sandbox-protected.kept /etc/aurcache/sandbox-protected
 fi
 EOF
 
@@ -616,10 +636,20 @@ else
         "$(get capabilities "$confined" | cut -d' ' -f1-2)"
 fi
 # With the policy unreadable to the build user, whatever the kernel, the
-# sandbox answers that every build is refused, so the worker would hold no
+# sandbox answers that it protects nothing, so the worker would hold no
 # named key.
-check "unreadable: sandbox says bad policy" "no-resolve-unix: bad policy" \
+check "unreadable: sandbox says no policy" "no-resolve-unix: no policy" \
     "$(get unreadable_capabilities "$confined" | cut -d' ' -f1-3)"
+# Masked by a link to /dev/null, the policy is no list: the answer is the one
+# for a missing file.
+if (( $(get landlock_abi "$confined") >= 9 )); then
+    check "masked:     sandbox says no list" \
+        "no-resolve-unix: no policy (/etc/aurcache/sandbox-protected is missing or lists nothing," \
+        "$(get masked_capabilities "$confined" | cut -d' ' -f1-9)"
+else
+    check "masked:     sandbox says the kernel cannot" "no-resolve-unix: kernel" \
+        "$(get masked_capabilities "$confined" | cut -d' ' -f1-2)"
+fi
 
 # Offered the agent, the build reaches it and builds.
 check "offered:    reaches the ssh-agent"   reached "$(get agent    "$offered")"
@@ -636,11 +666,13 @@ else
         echo "    skip $what (Landlock ABI $(get landlock_abi "$confined") < 9)"
     done
 fi
-# With the policy unreadable to the build user: the build is refused before
-# any of its code runs.
-check "unreadable: build refused"           failed  "$(get unreadable_build "$confined")"
-check "unreadable: by the sandbox"          refused "$(get unreadable_refusal "$confined")"
-check "unreadable: ssh key unreadable"      blocked "$(get unreadable_ssh "$confined")"
+# With the policy unreadable to the build user: the build runs as with no
+# list, and its log says why.
+check "unreadable: build runs"              built   "$(get unreadable_build "$confined")"
+check "unreadable: build log warns"         warned  "$(get unreadable_warning "$confined")"
+# Masked, the build runs as with no list, and its log has no warning.
+check "masked:     build runs"              built   "$(get masked_build "$confined")"
+check "masked:     build log has no warning" none   "$(get masked_warning "$confined")"
 
 # vsock: the open leg shows what this kernel allows; the confined leg must
 # refuse the socket itself.
