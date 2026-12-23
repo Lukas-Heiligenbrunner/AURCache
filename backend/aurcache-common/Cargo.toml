@@ -1,6 +1,6 @@
 [package]
 name = "aurcache-common"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "Types shared by AURCache's own crates (server, workers, CLI, web UI); internal, not a stable public API"
 license.workspace = true

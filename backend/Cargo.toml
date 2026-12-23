@@ -73,8 +73,8 @@ cloned_instead_of_copied = "warn"
 # them is a breaking bump (0.6 -> 0.7), so a requirement on the current version
 # only ever matches the release it was built with. Releasing them bumps both
 # `version` lines and these two requirements; aurcache-cli has its own version.
-aurcache-common = { version = "0.6", path = "aurcache-common", default-features = false }
-aurcache-client = { version = "0.6", path = "aurcache-client" }
+aurcache-common = { version = "0.7", path = "aurcache-common", default-features = false }
+aurcache-client = { version = "0.7", path = "aurcache-client" }
 
 tokio = "1.53.2"
 anyhow = "1.0.104"

@@ -682,7 +682,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "aurcache"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "aurcache-activitylog",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "aurcache-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "aurcache-client",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "aurcache-client"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "aurcache-common",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "aurcache-common"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "hex",
  "jiff 1.1.1",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "aurcache-sandbox"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "landlock",
  "libc",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "aurcache-worker"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "aurcache-activitylog",
@@ -1051,7 +1051,7 @@ dependencies = [
 
 [[package]]
 name = "aurcache-worker-demo"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "aurcache-common",
@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "aurcache-worker-docker"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "aurcache-build-agent",
@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "aurcache-worker-kube"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "aurcache-build-agent",

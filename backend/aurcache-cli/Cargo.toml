@@ -1,6 +1,6 @@
 [package]
 name = "aurcache-cli"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "aurcli: command-line client for AURCache, the Arch Linux AUR build server and package repository"
 license.workspace = true
