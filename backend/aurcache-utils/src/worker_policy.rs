@@ -9,8 +9,9 @@
 //! environment is fixed at start in every deployment, so a change needs a
 //! restart like any other setting.
 
+use crate::env_warning::Unparsed;
 use aurcache_common::server_env::{self, Var};
-use aurcache_common::units::parse_duration;
+use aurcache_common::units::{describe_duration, parse_duration};
 use std::sync::LazyLock;
 
 /// The server's worker tuning; see [`worker_policy`].
@@ -67,10 +68,13 @@ impl WorkerPolicy {
                 return default;
             };
             parse_duration(&raw).unwrap_or_else(|| {
-                tracing::warn!(
-                    "ignoring {key}={raw:?} (expected seconds, or a duration such as 90s or \
-                     5m); using {default}s"
-                );
+                let warning = Unparsed {
+                    var: key,
+                    value: &raw,
+                    expected: "expected seconds, or a duration such as 90s or 5m",
+                    default: &describe_duration(default),
+                };
+                tracing::warn!("{warning}");
                 default
             })
         };
@@ -79,7 +83,13 @@ impl WorkerPolicy {
                 return default;
             };
             raw.trim().parse().unwrap_or_else(|_| {
-                tracing::warn!("ignoring {key}={raw:?} (expected a whole number); using {default}");
+                let warning = Unparsed {
+                    var: key,
+                    value: &raw,
+                    expected: "expected a whole number",
+                    default: &default.to_string(),
+                };
+                tracing::warn!("{warning}");
                 default
             })
         };

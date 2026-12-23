@@ -4,6 +4,20 @@
 use sea_orm::sea_query::StringLen;
 use serde::{Deserialize, Serialize};
 
+/// How many characters of a fingerprint disambiguate two workers of one name.
+///
+/// The git short-hash idiom, and for the same reason: long enough that a
+/// collision needs contriving, short enough to read in a URL. The worker's
+/// page shows the fingerprint in full.
+const SHORT_FINGERPRINT: usize = 12;
+
+/// The head of a certificate fingerprint, as the web UI tells apart two
+/// workers of one name.
+#[must_use]
+pub fn short_fingerprint(fingerprint: &str) -> String {
+    fingerprint.chars().take(SHORT_FINGERPRINT).collect()
+}
+
 /// What the workers list shows about one machine.
 ///
 /// Deliberately not the database row. That carries `signed_cert` — the PEM
@@ -203,7 +217,16 @@ impl std::fmt::Display for ApprovalStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::ApprovalStatus;
+    use super::{ApprovalStatus, short_fingerprint};
+
+    /// Short enough to read, and never longer than the fingerprint it came
+    /// from -- the fixtures and tests use short ones.
+    #[test]
+    fn a_short_fingerprint_is_a_prefix() {
+        assert_eq!(short_fingerprint("0123456789abcdef0123"), "0123456789ab");
+        assert_eq!(short_fingerprint("abc"), "abc");
+        assert_eq!(short_fingerprint(""), "");
+    }
 
     /// The wire form, the stored form and `as_str` are the same three words
     /// the column has always held, so existing rows keep their meaning after

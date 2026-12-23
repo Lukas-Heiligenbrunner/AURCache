@@ -56,13 +56,9 @@ pub async fn prepare() -> anyhow::Result<()> {
 /// Rank [`RANKED`]'s mirrors on `MIRROR_RANK_SCHEDULE`, when nothing else
 /// supplies its mirrorlist.
 ///
-/// `None` when ranking does not run at all: switched off, or the list is the
-/// operator's.
-///
-/// # Errors
-///
-/// The schedule does not parse; the activity log says so too.
-pub fn start_ranking(activity: ActivityLog) -> anyhow::Result<Option<JoinHandle<()>>> {
+/// `None` when ranking does not run at all: switched off, the list is the
+/// operator's, or the schedule does not parse, which the activity log says.
+pub fn start_ranking(activity: ActivityLog) -> Option<JoinHandle<()>> {
     match supplier(
         configured(RANKED).is_some(),
         mounted_mirrorlist().is_some(),
@@ -70,11 +66,11 @@ pub fn start_ranking(activity: ActivityLog) -> anyhow::Result<Option<JoinHandle<
     ) {
         Supplier::Environment => {
             info!("Mirror ranking is off: {} is set", env_var(RANKED));
-            return Ok(None);
+            return None;
         }
         Supplier::Mount => {
             info!("Mirror ranking is off: a mounted mirrorlist is the {RANKED} one");
-            return Ok(None);
+            return None;
         }
         Supplier::Ranking => {}
     }
@@ -87,17 +83,20 @@ pub fn start_ranking(activity: ActivityLog) -> anyhow::Result<Option<JoinHandle<
         .unwrap_or_else(|_| "@weekly".to_string());
     if aurcache_common::schedule::is_off(&cron_str) {
         info!("Mirror ranking is off (MIRROR_RANK_SCHEDULE={cron_str:?})");
-        return Ok(None);
+        return None;
     }
-    let read = schedule(Job::MirrorRanking, &cron_str).inspect_err(|e| {
-        // In the activity log as well as the error: a schedule in a syntax
-        // this version does not read is otherwise only a startup log line,
-        // and ranking stops.
-        activity.emit(Event::ScheduleInvalid {
-            job: Job::MirrorRanking.name().to_string(),
-            error: e.to_string(),
-        });
-    })?;
+    let read = match schedule(Job::MirrorRanking, &cron_str) {
+        Ok(read) => read,
+        Err(e) => {
+            // In the activity log, which also logs it with its fix: ranking
+            // stops.
+            activity.emit(Event::ScheduleInvalid {
+                job: Job::MirrorRanking.name().to_string(),
+                error: e.to_string(),
+            });
+            return None;
+        }
+    };
     if let Some(read_as) = &read.rewritten {
         activity.emit(Event::ScheduleOutdated {
             job: Job::MirrorRanking.name().to_string(),
@@ -107,7 +106,7 @@ pub fn start_ranking(activity: ActivityLog) -> anyhow::Result<Option<JoinHandle<
     }
     let schedule = read.schedule;
 
-    Ok(Some(tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let mut reported = false;
         loop {
             // A schedule with no next run (`0 0 31 2 *`) waits and says so.
@@ -134,7 +133,7 @@ pub fn start_ranking(activity: ActivityLog) -> anyhow::Result<Option<JoinHandle<
                 tokio::time::sleep(Duration::from_secs(60 * 30)).await;
             }
         }
-    })))
+    }))
 }
 
 /// Who supplies [`RANKED`]'s mirrorlist.

@@ -16,7 +16,7 @@ use aurcache_common::api::ssh::SshKey;
 use aurcache_common::server_env::{AURCACHE_GIT_SSH_KEY, AURCACHE_SSH_KNOWN_HOSTS};
 use aurcache_common::source::SshRemote;
 use hmac::{KeyInit, Mac};
-use ssh_key::known_hosts::{Entry, HostPatterns, KnownHosts, Marker};
+use ssh_key::known_hosts::{Entry, HostPatterns, Marker};
 use ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey};
 
 const KEY_FILE: &str = "id_ed25519";
@@ -409,17 +409,33 @@ fn read_entries(path: &Path) -> anyhow::Result<Vec<Entry>> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     let mut entries = Vec::new();
-    for (index, entry) in KnownHosts::new(&text).enumerate() {
-        match entry {
+    // Line by line rather than through `KnownHosts`, which does not say on
+    // which line an entry is. A comment and trailing blanks are dropped as it
+    // drops them.
+    for (index, line) in text.lines().enumerate() {
+        let line = line
+            .split_once('#')
+            .map_or(line, |(entry, _)| entry)
+            .trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        match line.parse() {
             Ok(entry) => entries.push(entry),
-            Err(e) => tracing::warn!(
-                "Skipping entry {} of {}, which does not parse: {e}",
-                index + 1,
-                path.display()
-            ),
+            Err(e) => tracing::warn!("{}", unparsed_line(path, index + 1, &e)),
         }
     }
     Ok(entries)
+}
+
+/// The warning for line `number` of the `known_hosts` file at `path`, which
+/// does not parse because of `error`.
+fn unparsed_line(path: &Path, number: usize, error: &ssh_key::Error) -> String {
+    format!(
+        "Line {number} of {} does not parse: {error}. The server skips it, and checks hosts \
+         against the other lines. Fix that line, or remove it from the file.",
+        path.display()
+    )
 }
 
 /// What `entries` say of `presented` as the key of the host `name`.
@@ -512,6 +528,7 @@ pub fn private_paths() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ssh_key::known_hosts::KnownHosts;
 
     const GITHUB_ED25519: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
@@ -537,6 +554,25 @@ mod tests {
             host: host.to_string(),
             port,
         }
+    }
+
+    /// A line that does not parse costs only itself, and its warning says
+    /// how to fix it.
+    #[test]
+    fn a_line_that_does_not_parse_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(KNOWN_HOSTS_FILE);
+        let good = format!("github.com {GITHUB_ED25519}");
+        fs::write(&file, format!("# hosts\n\n{good} # forge\nnot a key\n")).unwrap();
+        assert_eq!(read_entries(&file).unwrap(), entries(&good));
+        let error = "not a key".parse::<Entry>().unwrap_err();
+        assert_eq!(
+            unparsed_line(Path::new("/ssh/known_hosts"), 4, &error),
+            format!(
+                "Line 4 of /ssh/known_hosts does not parse: {error}. The server skips it, and \
+                 checks hosts against the other lines. Fix that line, or remove it from the file."
+            )
+        );
     }
 
     #[test]

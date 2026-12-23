@@ -17,25 +17,13 @@ use crate::screens::workers::{
     KindBadge, Liveness, PausedBadge, StatusBadge, WorkerAction, WorkerRequest, architectures,
 };
 use aurcache_client::{Worker as WorkerRow, WorkerConfigUpdate, WorkerConfigView};
+use aurcache_common::api::worker::short_fingerprint;
 use aurcache_common::worker_config::{
     Applies, EffectiveConfig, EffectiveSetting, EffectiveSource, SettingDecl, SettingStatus,
     ValueKind,
 };
 use dioxus::prelude::*;
 use std::collections::BTreeMap;
-
-/// How many characters of a fingerprint disambiguate two workers of one name.
-///
-/// The git short-hash idiom, and for the same reason: long enough that a
-/// collision needs contriving, short enough to read in a URL. The page shows
-/// the fingerprint in full.
-const SHORT_FINGERPRINT: usize = 12;
-
-/// The head of a fingerprint, as a URL carries it.
-#[must_use]
-pub(crate) fn short_fingerprint(fingerprint: &str) -> String {
-    fingerprint.chars().take(SHORT_FINGERPRINT).collect()
-}
 
 /// What a URL naming a worker turned out to mean.
 #[derive(Debug, PartialEq, Eq)]
@@ -881,10 +869,7 @@ fn SourceNote(decl: SettingDecl, effective: EffectiveSetting) -> Element {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Resolved, group_by_category, name_segments, resolve, shared_names, short_fingerprint,
-        worker_route,
-    };
+    use super::{Resolved, group_by_category, name_segments, resolve, shared_names, worker_route};
     use crate::routes::Route;
     use aurcache_client::{ApprovalStatus, Worker as WorkerRow};
     use aurcache_common::worker_config::{Applies, SettingDecl, ValueKind};
@@ -1010,15 +995,6 @@ mod tests {
         assert_eq!(name, vec!["ci".to_string(), "runner".to_string()]);
         assert_eq!(name.join("/"), "ci/runner");
         assert_eq!(name_segments("ci/runner"), name);
-    }
-
-    /// Short enough to read, and never longer than the fingerprint it came
-    /// from -- the fixtures and tests use short ones.
-    #[test]
-    fn a_short_fingerprint_is_a_prefix() {
-        assert_eq!(short_fingerprint("0123456789abcdef0123"), "0123456789ab");
-        assert_eq!(short_fingerprint("abc"), "abc");
-        assert_eq!(short_fingerprint(""), "");
     }
 
     fn decl(key: &str, category: &str) -> SettingDecl {

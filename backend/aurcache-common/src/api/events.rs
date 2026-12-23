@@ -719,6 +719,24 @@ pub enum Segment {
     Entity(EntityRef),
 }
 
+/// How to fix the schedule of `job` (as [`Event::ScheduleInvalid`] names it),
+/// as a sentence with a leading space; empty for a job that this version does
+/// not know.
+fn schedule_fix(job: &str) -> String {
+    match job {
+        // The Settings page shows a value from the environment, but cannot
+        // change or reset it.
+        "auto_update" => " If AUTO_UPDATE_SCHEDULE sets it, fix that variable. If not, change \
+                           or reset it on the Settings page."
+            .to_string(),
+        "mirror_ranking" => format!(
+            " Set {} to another schedule, or unset it.",
+            crate::server_env::MIRROR_RANK_SCHEDULE
+        ),
+        _ => String::new(),
+    }
+}
+
 fn text(text: impl Into<String>) -> Segment {
     Segment::Text(text.into())
 }
@@ -1273,8 +1291,10 @@ impl Event {
                 out
             }
             Self::ScheduleInvalid { job, error } => vec![text(format!(
-                "the {} schedule cannot be used: {error}",
-                job.replace('_', " ")
+                "the {} schedule cannot be used: {}.{}",
+                job.replace('_', " "),
+                error.trim_end_matches('.'),
+                schedule_fix(job),
             ))],
             Self::ScheduleOutdated {
                 job,
@@ -1781,6 +1801,31 @@ mod tests {
         }
         .message();
         assert_eq!(message, "publishing hello #7 failed: disk full");
+    }
+
+    /// An unusable schedule says where to fix it: the environment or the
+    /// Settings page for the auto-update setting, the environment for mirror
+    /// ranking.
+    #[test]
+    fn an_unusable_schedule_says_how_to_fix_it() {
+        let message = |job: &str| {
+            Event::ScheduleInvalid {
+                job: job.to_string(),
+                error: "\"H 3 * *\" has 4 fields.".to_string(),
+            }
+            .message()
+        };
+        assert_eq!(
+            message("auto_update"),
+            "the auto update schedule cannot be used: \"H 3 * *\" has 4 fields. If \
+             AUTO_UPDATE_SCHEDULE sets it, fix that variable. If not, change or reset it on the \
+             Settings page."
+        );
+        assert_eq!(
+            message("mirror_ranking"),
+            "the mirror ranking schedule cannot be used: \"H 3 * *\" has 4 fields. Set \
+             MIRROR_RANK_SCHEDULE to another schedule, or unset it."
+        );
     }
 
     /// Every entity a payload names appears in its sentence, so the browser can
