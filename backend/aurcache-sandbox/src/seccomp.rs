@@ -307,22 +307,46 @@ pub enum Vsock {
     /// [`Policy::NoVsock`] is installed.
     Refused,
     /// No filter could be installed, for the reason given: vsock is open.
-    Open(String),
+    Open(Unfiltered),
+}
+
+/// Why no seccomp filter could be installed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unfiltered {
+    /// No filter is written for the architecture that this program runs as.
+    NoFilter,
+    /// The kernel, or what stands for it, refused every filter with
+    /// `EINVAL`, given here: qemu's user-mode emulation does, and so does a
+    /// kernel without `CONFIG_SECCOMP_FILTER`. The errno cannot tell them
+    /// apart.
+    Unsupported(String),
 }
 
 impl Vsock {
-    /// What to say on stderr, which lands in the build's log on a worker:
-    /// nothing when it is refused.
+    /// What to say on stderr, which lands in the build's log on a worker and
+    /// in the server's log for a parse: nothing when it is refused.
     #[must_use]
     pub fn warning(&self) -> Option<String> {
-        match self {
-            Self::Refused => None,
-            Self::Open(why) => Some(format!(
-                "aurcache-sandbox: WARNING: AF_VSOCK is not refused ({why}). In a \
-                 virtual machine, the PKGBUILD's code can reach the hypervisor's vsock \
-                 services and the machine's own vsock listeners."
-            )),
-        }
+        let Self::Open(why) = self else {
+            return None;
+        };
+        let (cause, fix) = match why {
+            Unfiltered::NoFilter => (
+                "no seccomp filter is written for this architecture".to_string(),
+                "To close it, disable vsock in the virtual machine (blacklist the vsock \
+                 modules, or use a kernel without vsock).",
+            ),
+            Unfiltered::Unsupported(err) => (
+                format!("no seccomp filter can be installed here: {err}"),
+                "To refuse it, run on a CPU that runs this architecture natively, not under \
+                 qemu's user-mode emulation, with a kernel that has CONFIG_SECCOMP_FILTER.",
+            ),
+        };
+        Some(format!(
+            "aurcache-sandbox: WARNING: AF_VSOCK is not refused ({cause}), so in a virtual \
+             machine the PKGBUILD's code can reach the hypervisor's vsock services and the \
+             machine's own vsock listeners. {fix}"
+        ))
     }
 }
 
@@ -331,9 +355,7 @@ impl Vsock {
 /// [`Vsock::Open`] where no filter can be installed at all.
 pub fn refuse_vsock() -> Result<Vsock, String> {
     let Some(arch) = native() else {
-        return Ok(Vsock::Open(
-            "no filter is written for this architecture".into(),
-        ));
+        return Ok(Vsock::Open(Unfiltered::NoFilter));
     };
     let filter = program(&arch, Policy::NoVsock);
     let err = match install(&filter) {
@@ -356,10 +378,7 @@ pub fn refuse_vsock() -> Result<Vsock, String> {
     // Not a malformed filter: the kernel checks only a filter's shape, and
     // the tests install every shape `program` builds.
     if err.raw_os_error() == Some(libc::EINVAL) {
-        return Ok(Vsock::Open(format!(
-            "no seccomp filter can be installed here ({err}): qemu's user-mode \
-             emulation refuses one, and so does a kernel without CONFIG_SECCOMP_FILTER"
-        )));
+        return Ok(Vsock::Open(Unfiltered::Unsupported(err.to_string())));
     }
     Err(format!("cannot install the seccomp filter: {err}"))
 }

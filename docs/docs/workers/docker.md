@@ -60,12 +60,17 @@ build directory. The default one includes its mirrorlists from
 
 With `BUILD_ARTIFACT_DIR` set the worker builds against the mounted Docker
 socket: the directory must be a path the Docker daemon can bind, with the same
-directory visible to the worker. Nothing is run from it, so a filesystem
-mounted `noexec` is fine. Without it, the [hybrid image](./hybrid.md)
-builds against a Podman it runs inside its own container.
+directory visible to the worker. It must be an absolute path. Docker reads
+anything else, such as `artifact_cache`, as the name of a volume, and refuses
+to bind a build's directory under it. Podman does the same, except that it
+reads a `./` or `../` path from its service's working directory. Nothing is
+run from it, so a filesystem mounted `noexec` is fine. Without it, the
+[hybrid image](./hybrid.md) builds against a Podman it runs inside its own
+container.
 
-The worker creates the directory mode `0700` and warns at startup when it is
-open to others: keep it `0700`, owned by the worker's user
+The worker creates the directory with mode `0700` when it is not there, and
+warns at startup when it is open to others: keep it `0700`, owned by the
+worker's user
 ([why](../overview/upgrading.md#from-0-6)). To fix one that is open, run
 `chmod 700` on the directory on the Docker host: the path that
 `BUILD_ARTIFACT_DIR` names, not the path inside the worker's container.

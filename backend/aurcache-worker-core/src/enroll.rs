@@ -319,7 +319,7 @@ fn try_finish_enrollment(
 /// From any answer to a registration, approved or still pending: it
 /// describes the deployment rather than this worker's standing.
 fn repo_section(cfg: &CoreConfig, status: &RegisterStatus) -> Option<RepoSection> {
-    let section = status.repo_template.as_deref().and_then(|template| {
+    let section = template(status).and_then(|template| {
         RepoSection::render(
             template,
             &cfg.aurcache_url,
@@ -327,14 +327,60 @@ fn repo_section(cfg: &CoreConfig, status: &RegisterStatus) -> Option<RepoSection
             cfg.repo_url.as_deref(),
         )
     });
-    match section.as_ref().and_then(RepoSection::server) {
-        Some(server) => tracing::info!("Package repository for this worker: {server}"),
-        None => tracing::warn!(
-            "No usable [repo] section for this worker; builds cannot resolve \
-             AURCache-built dependencies"
-        ),
+    match server(status, section.as_ref()) {
+        Ok(server) => tracing::info!("Package repository for this worker: {server}"),
+        Err(no_repo) => tracing::warn!("{no_repo}"),
     }
     section
+}
+
+/// The server's `[repo]` template, when it sent one that is not blank.
+fn template(status: &RegisterStatus) -> Option<&str> {
+    status
+        .repo_template
+        .as_deref()
+        .filter(|template| !template.trim().is_empty())
+}
+
+/// Where `section`, rendered from `status`'s template, points builds.
+fn server<'a>(
+    status: &RegisterStatus,
+    section: Option<&'a RepoSection>,
+) -> Result<&'a url::Url, NoRepo> {
+    if template(status).is_none() {
+        return Err(NoRepo::NoTemplate);
+    }
+    section
+        .and_then(RepoSection::server)
+        .ok_or(NoRepo::Unusable)
+}
+
+/// Why this worker has no package repository to give its builds.
+/// Shown, it says what to do about it.
+#[derive(Debug, PartialEq, Eq)]
+enum NoRepo {
+    /// The server sent no template. `AURCACHE_REPO_URL` changes a template,
+    /// so it cannot stand in for one.
+    NoTemplate,
+    /// The template gave no section with a URL that the worker can fetch.
+    Unusable,
+}
+
+impl std::fmt::Display for NoRepo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoTemplate => {
+                "The server sent no package repository template, so builds cannot resolve \
+                 AURCache-built dependencies. Every AURCache server sends one: check that \
+                 AURCACHE_URL names an AURCache server"
+            }
+            Self::Unusable => {
+                "No usable [repo] section for this worker; builds cannot resolve \
+                 AURCache-built dependencies. Set AURCACHE_REPO_URL on this worker to the \
+                 package repository's base URL as it reaches it, such as http://aurcache:8081"
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -380,5 +426,50 @@ mod tests {
             ..status(ApprovalStatus::Approved)
         };
         assert_eq!(repo_section(&cfg, &none), None);
+        let warning = server(&none, None).unwrap_err();
+        assert_eq!(warning, NoRepo::NoTemplate);
+        let warning = warning.to_string();
+        assert!(
+            warning.starts_with("The server sent no package repository template"),
+            "{warning}"
+        );
+        assert!(!warning.contains("AURCACHE_REPO_URL"), "{warning}");
+
+        let blank = RegisterStatus {
+            repo_template: Some("\n".into()),
+            ..status(ApprovalStatus::Approved)
+        };
+        assert_eq!(repo_section(&cfg, &blank), None);
+        assert_eq!(server(&blank, None), Err(NoRepo::NoTemplate));
+    }
+
+    /// A template that gives no URL to fetch from is fixed on the worker,
+    /// with `AURCACHE_REPO_URL`.
+    #[test]
+    fn an_unusable_template_names_the_override() {
+        let cfg = CoreConfig {
+            aurcache_url: "not a URL".into(),
+            ..CoreConfig::from_env("test".into(), Vec::new())
+        };
+        let approved = status(ApprovalStatus::Approved);
+        let section = repo_section(&cfg, &approved);
+        let warning = server(&approved, section.as_ref()).unwrap_err();
+        assert_eq!(warning, NoRepo::Unusable);
+        assert!(
+            warning
+                .to_string()
+                .contains("Set AURCACHE_REPO_URL on this worker"),
+            "{warning}"
+        );
+
+        let cfg = CoreConfig {
+            repo_url: Some("http://aurcache:8081".into()),
+            ..cfg
+        };
+        let section = repo_section(&cfg, &approved);
+        assert_eq!(
+            server(&approved, section.as_ref()).map(url::Url::as_str),
+            Ok("http://aurcache:8081/$arch")
+        );
     }
 }
