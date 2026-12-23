@@ -84,11 +84,6 @@ pub fn command_in(program: &str, tmpdir: &Path) -> Command {
     cmd
 }
 
-/// Whether there is a chroot here already, rather than an empty directory.
-pub(crate) fn base_exists(root: &Path) -> bool {
-    root.join(".arch-chroot").exists() || (root.exists() && root.join("usr").exists())
-}
-
 /// `mkarchroot` a fresh base chroot, seeded with the job's `pacman.conf`
 /// without AURCache's repository ([`PacmanConfs::upgrade`]): the base is only
 /// ever upgraded, and an upgrade is what that repository must stay out of.

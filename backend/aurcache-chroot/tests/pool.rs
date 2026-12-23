@@ -82,11 +82,16 @@ fn config(scratch: &Scratch, total: u64) -> PoolConfig {
     }
 }
 
+/// What `mkarchroot` writes once a chroot's packages are installed: without
+/// it, a pool has no base.
+const BASE_MARKER: &str = ".arch-chroot";
+
 /// Stand in for `mkarchroot`: a base subvolume with some content.
 async fn make_base(pool: &Pool, megabytes: u64) {
     let root = pool.root();
     sudo_ok(&["btrfs", "subvolume", "create", root.to_str().unwrap()]);
     sudo_ok(&["mkdir", "-p", root.join("usr").to_str().unwrap()]);
+    sudo_ok(&["touch", root.join(BASE_MARKER).to_str().unwrap()]);
     sudo_ok(&[
         "sh",
         "-c",
@@ -252,6 +257,27 @@ async fn a_sweep_clears_what_a_killed_worker_left() {
     assert!(!pool.path().join("job-8.data").exists());
 
     pool.release(running).await;
+    pool.unmount().await.unwrap();
+}
+
+/// `mkarchroot` leaves a lock beside the chroot it makes, root's, which
+/// nothing takes again.
+#[tokio::test]
+async fn a_sweep_deletes_the_locks_mkarchroot_left() {
+    if !enabled() {
+        return;
+    }
+    let scratch = Scratch::new("devtools-locks");
+    let pool = Pool::open(config(&scratch, 600 * MIB)).await.unwrap();
+    let locks = ["root.lock", "root.next.lock"].map(|name| pool.path().join(name));
+    for lock in &locks {
+        sudo_ok(&["touch", lock.to_str().unwrap()]);
+    }
+
+    pool.sweep(&HashSet::new(), None).await;
+    for lock in &locks {
+        assert!(!lock.exists(), "{} is left", lock.display());
+    }
     pool.unmount().await.unwrap();
 }
 
@@ -756,6 +782,34 @@ async fn refresh_recovery_finishes_both_crash_states() {
     ]);
     pool.recover_refresh().await.unwrap();
     assert!(!pool.next_root().exists());
+    pool.unmount().await.unwrap();
+}
+
+/// A base made from nothing is made as `root.next`: a build that starts
+/// meanwhile finds no base, rather than a snapshot of a half-made one.
+#[tokio::test]
+async fn a_new_base_is_leased_only_once_moved_in() {
+    if !enabled() {
+        return;
+    }
+    let scratch = Scratch::new("install");
+    let pool = Pool::open(config(&scratch, 1024 * MIB)).await.unwrap();
+    let next = pool.next_root();
+    sudo_ok(&["btrfs", "subvolume", "create", next.to_str().unwrap()]);
+    sudo_ok(&["mkdir", next.join("usr").to_str().unwrap()]);
+    sudo_ok(&["touch", next.join(BASE_MARKER).to_str().unwrap()]);
+    write_gen(&next, 1);
+    assert!(
+        pool.lease(1, None).await.is_err(),
+        "no build snapshots a base still being made"
+    );
+
+    pool.charge_to_total(&next).await.unwrap();
+    pool.install_next().unwrap();
+    assert!(!next.exists());
+    let build = pool.lease(2, None).await.unwrap();
+    assert!(read_gen(build.chroot()).iter().all(|g| g == "1"));
+    pool.release(build).await;
     pool.unmount().await.unwrap();
 }
 
