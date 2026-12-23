@@ -16,7 +16,9 @@
 //! way the worker keeps a build's container there (`--keep-unit`). Pacman runs
 //! as that root, and so does code that its dependencies leave for root.
 
-use aurcache_worker::build_firewall::{BuildNetwork, Inputs, ServerHosts, Table};
+use aurcache_worker::build_firewall::{
+    BuildNetwork, Cause, Claim, Inputs, Mode, Opened, ServerHosts, Status, Table,
+};
 use aurcache_worker::cgroup::{BuildCgroup, BuildLimits, Hierarchy};
 use aurcache_worker_core::repo::{Endpoint, RepoSection};
 use std::collections::BTreeMap;
@@ -329,10 +331,10 @@ struct Probed {
 
 /// The policy put in place on `hierarchy`'s builds, in `table`, refusing
 /// `server`'s hosts.
-fn enforced(table: Table, hierarchy: &Hierarchy, server: ServerHosts) -> BuildNetwork {
-    let network = BuildNetwork::install(table, Some(hierarchy), server);
+async fn enforced(table: Table, hierarchy: &Hierarchy, server: ServerHosts) -> BuildNetwork {
+    let network = BuildNetwork::install(Mode::Required, table, Some(hierarchy), server);
     assert!(
-        matches!(network, BuildNetwork::Enforced(_)),
+        network.status().await == Status::Enforced,
         "`socket cgroupv2` should match builds here (see the error above)"
     );
     network
@@ -362,7 +364,7 @@ async fn root_in_a_builds_container_is_held_by_its_cgroup() {
     let nas = listen("127.0.0.2:0");
     let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
     let conf = pacman_conf(repo.port());
-    let network = enforced(Table::for_worker("c9a0"), &hierarchy, conf.server());
+    let network = enforced(Table::for_worker("c9a0"), &hierarchy, conf.server()).await;
 
     // After the worker started: a build's rules read the host's links as it
     // starts.
@@ -371,7 +373,8 @@ async fn root_in_a_builds_container_is_held_by_its_cgroup() {
 
     let cgroup = hierarchy
         .for_build(4242, &BuildLimits::default())
-        .expect("creating the build cgroup");
+        .expect("creating the build cgroup")
+        .cgroup;
     let rules = network
         .open(
             4242,
@@ -386,6 +389,7 @@ async fn root_in_a_builds_container_is_held_by_its_cgroup() {
         )
         .await
         .expect("loading the build's rules")
+        .rules()
         .expect("rules, with the policy enforced");
 
     let targets = [
@@ -519,10 +523,11 @@ async fn the_rules_of_a_build_cancelled_while_they_load_are_removed() {
     let table = Table::for_worker("ca9ce1");
     let repo = listen("127.0.0.1:0");
     let conf = pacman_conf(repo.port());
-    let network = enforced(table.clone(), &hierarchy, conf.server());
+    let network = enforced(table.clone(), &hierarchy, conf.server()).await;
     let cgroup = hierarchy
         .for_build(4343, &BuildLimits::default())
-        .expect("creating the build cgroup");
+        .expect("creating the build cgroup")
+        .cgroup;
 
     // What nftables itself saw: that the cancelled build's rules did go in,
     // and not only that none are left.
@@ -580,14 +585,16 @@ async fn a_routed_repositorys_host_is_reached_only_at_the_repository() {
     let lan = Lan::up();
     let [api, repo, internet] = lan.listen_on(["198.51.100.7", "198.51.100.7", "2001:db8:100::7"]);
     let conf = pacman_conf_at(repo.addr);
-    let network = enforced(Table::for_worker("4e90"), &hierarchy, conf.server());
+    let network = enforced(Table::for_worker("4e90"), &hierarchy, conf.server()).await;
     let cgroup = hierarchy
         .for_build(4444, &BuildLimits::default())
-        .expect("creating the build cgroup");
+        .expect("creating the build cgroup")
+        .cgroup;
     let rules = network
         .open(4444, Some(&cgroup), conf.inputs())
         .await
         .expect("loading the build's rules")
+        .rules()
         .expect("rules, with the policy enforced");
 
     let probed = probe_in(
@@ -648,14 +655,16 @@ async fn a_routed_servers_host_is_refused_though_the_repository_is_elsewhere() {
         }),
         ..conf.server()
     };
-    let network = enforced(Table::for_worker("5e7e"), &hierarchy, server);
+    let network = enforced(Table::for_worker("5e7e"), &hierarchy, server).await;
     let cgroup = hierarchy
         .for_build(4545, &BuildLimits::default())
-        .expect("creating the build cgroup");
+        .expect("creating the build cgroup")
+        .cgroup;
     let rules = network
         .open(4545, Some(&cgroup), conf.inputs())
         .await
         .expect("loading the build's rules")
+        .rules()
         .expect("rules, with the policy enforced");
 
     let probed = probe_in(
@@ -707,23 +716,27 @@ async fn a_build_opened_while_another_runs_leaves_it_held() {
     let lan = Lan::up();
     let [api, repo] = lan.listen_on(["198.51.100.7", "198.51.100.7"]);
     let conf = pacman_conf_at(repo.addr);
-    let network = enforced(Table::for_worker("add0"), &hierarchy, conf.server());
+    let network = enforced(Table::for_worker("add0"), &hierarchy, conf.server()).await;
     let running = hierarchy
         .for_build(4646, &BuildLimits::default())
-        .expect("creating the build cgroup");
+        .expect("creating the build cgroup")
+        .cgroup;
     let rules = network
         .open(4646, Some(&running), conf.inputs())
         .await
         .expect("loading the running build's rules")
+        .rules()
         .expect("rules, with the policy enforced");
 
     let next = hierarchy
         .for_build(4647, &BuildLimits::default())
-        .expect("creating the build cgroup");
+        .expect("creating the build cgroup")
+        .cgroup;
     let next_rules = network
         .open(4647, Some(&next), conf.inputs())
         .await
         .expect("loading the next build's rules, the server's addresses added again")
+        .rules()
         .expect("rules, with the policy enforced");
 
     let probed = probe_in(&running, &[api.target("server-api")]);
@@ -782,11 +795,7 @@ async fn builds_starting_at_once_all_load() {
     let hierarchy = Arc::new(Hierarchy::prepare().expect("preparing the cgroup hierarchy"));
     let repo = listen("127.0.0.1:0");
     let conf = pacman_conf(repo.port());
-    let network = Arc::new(enforced(
-        Table::for_worker("a70ce"),
-        &hierarchy,
-        conf.server(),
-    ));
+    let network = Arc::new(enforced(Table::for_worker("a70ce"), &hierarchy, conf.server()).await);
     let link = MergeLink::up();
     let open = |build_id: i32| {
         let (hierarchy, network) = (Arc::clone(&hierarchy), Arc::clone(&network));
@@ -794,11 +803,13 @@ async fn builds_starting_at_once_all_load() {
         async move {
             let cgroup = hierarchy
                 .for_build(build_id, &BuildLimits::default())
-                .expect("creating the build cgroup");
+                .expect("creating the build cgroup")
+                .cgroup;
             let rules = network
                 .open(build_id, Some(&cgroup), inputs)
                 .await
                 .unwrap_or_else(|e| panic!("build {build_id}'s rules did not load: {e:#}"))
+                .rules()
                 .expect("rules, with the policy enforced");
             let _ = rules.close().await;
         }
@@ -817,6 +828,175 @@ async fn builds_starting_at_once_all_load() {
     }
 }
 
+/// Remove `table`, as `flush ruleset` would.
+fn delete_table(table: &Table) {
+    let deleted = Command::new("nft")
+        .args(["delete", "table", "inet", table.name()])
+        .status()
+        .expect("running nft");
+    assert!(deleted.success());
+}
+
+/// A worker in auto mode that cannot apply the policy removes its table,
+/// which an earlier run left, and builds run without the policy.
+#[tokio::test]
+#[ignore = "restructures the caller's cgroup and adds nftables tables; run in a privileged container"]
+async fn a_worker_without_the_policy_removes_its_table() {
+    let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
+    let table = Table::for_worker("a0702");
+    let _earlier = enforced(table.clone(), &hierarchy, ServerHosts::default()).await;
+    assert!(nft_lists(&["table", "inet", table.name()]));
+
+    let network = BuildNetwork::install(Mode::Auto, table.clone(), None, ServerHosts::default());
+    assert_eq!(network.status().await, Status::Unprotected(Cause::NoCgroup));
+    assert!(!nft_lists(&["table", "inet", table.name()]));
+}
+
+/// A table that something removed, as `flush ruleset` does, is not put in
+/// place again: in auto mode, the next builds run without the policy, and
+/// tell the server until one of them has.
+#[tokio::test]
+#[ignore = "restructures the caller's cgroup and adds nftables tables; run in a privileged container"]
+async fn a_removed_table_leaves_builds_without_the_policy() {
+    let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
+    let repo = listen("127.0.0.1:0");
+    let conf = pacman_conf(repo.port());
+    let table = Table::for_worker("f1a5");
+    let network = BuildNetwork::install(Mode::Auto, table.clone(), Some(&hierarchy), conf.server());
+    assert_eq!(network.status().await, Status::Enforced);
+    delete_table(&table);
+
+    let removed = Cause::TableRemoved(table.name().to_string());
+    for (build_id, claim) in [(4747, Claim::Claimed), (4748, Claim::Taken)] {
+        let cgroup = hierarchy
+            .for_build(build_id, &BuildLimits::default())
+            .expect("creating the build cgroup")
+            .cgroup;
+        let opened = network
+            .open(build_id, Some(&cgroup), conf.inputs())
+            .await
+            .expect("a build without the policy");
+        let Opened::Unprotected(cause) = opened else {
+            panic!("build {build_id} should run without the policy");
+        };
+        assert_eq!(cause, removed);
+        assert_eq!(
+            network.claim_report(&cause).await,
+            claim,
+            "build {build_id}"
+        );
+    }
+    assert_eq!(network.status().await, Status::Unprotected(removed));
+    assert!(!nft_lists(&["table", "inet", table.name()]));
+}
+
+/// A worker that requires the policy refuses a build whose rules do not
+/// load because its table is gone, with the fix, and takes no more builds.
+#[tokio::test]
+#[ignore = "restructures the caller's cgroup and adds nftables tables; run in a privileged container"]
+async fn a_required_policy_refuses_a_build_without_its_table() {
+    let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
+    let repo = listen("127.0.0.1:0");
+    let conf = pacman_conf(repo.port());
+    let table = Table::for_worker("4e9d");
+    let network = enforced(table.clone(), &hierarchy, conf.server()).await;
+    delete_table(&table);
+
+    let cgroup = hierarchy
+        .for_build(4848, &BuildLimits::default())
+        .expect("creating the build cgroup")
+        .cgroup;
+    let refused = network.open(4848, Some(&cgroup), conf.inputs()).await;
+    let Err(e) = refused else {
+        panic!("a build without its rules ran");
+    };
+    let removed = Cause::TableRemoved(table.name().to_string());
+    assert_eq!(e.to_string(), removed.refusal());
+    assert!(e.to_string().contains(removed.fix()), "{e:#}");
+    assert_eq!(network.status().await, Status::Declining(removed.clone()));
+    assert_eq!(network.declining_reason().await, Some(removed.refusal()));
+    assert!(!nft_lists(&["table", "inet", table.name()]));
+}
+
+/// Rules that do not load into a table that is there, here because nft
+/// refuses one of them, fail that build alone, in auto mode too: the table
+/// stays, the policy stays enforced, and the next build gets its rules.
+#[tokio::test]
+#[ignore = "restructures the caller's cgroup and adds nftables tables; run in a privileged container"]
+async fn rules_that_do_not_load_fail_their_build_alone() {
+    let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
+    let repo = listen("127.0.0.1:0");
+    let conf = pacman_conf(repo.port());
+    let table = Table::for_worker("b4d1");
+    let network = BuildNetwork::install(Mode::Auto, table.clone(), Some(&hierarchy), conf.server());
+    assert_eq!(network.status().await, Status::Enforced);
+
+    // nft refuses a rule on a cgroup that is not there.
+    let failing = hierarchy
+        .for_build(4949, &BuildLimits::default())
+        .expect("creating the build cgroup")
+        .cgroup;
+    let name = failing.name().expect("the build cgroup's name");
+    std::fs::remove_dir(Path::new("/sys/fs/cgroup").join(&name.path))
+        .expect("removing the build cgroup");
+    let failed = network.open(4949, Some(&failing), conf.inputs()).await;
+    let Err(e) = failed else {
+        panic!("rules on a cgroup that is not there loaded");
+    };
+    assert!(
+        format!("{e:#}").contains("loading the build's network rules"),
+        "{e:#}"
+    );
+    assert_eq!(network.status().await, Status::Enforced);
+    assert!(nft_lists(&["table", "inet", table.name()]));
+
+    let next = hierarchy
+        .for_build(4950, &BuildLimits::default())
+        .expect("creating the build cgroup")
+        .cgroup;
+    let rules = network
+        .open(4950, Some(&next), conf.inputs())
+        .await
+        .expect("loading the next build's rules")
+        .rules()
+        .expect("rules, with the policy enforced");
+    let _ = rules.close().await;
+}
+
+/// A server's host that did not resolve at startup leaves builds without the
+/// policy until it does; trying again then puts the policy in place.
+#[tokio::test]
+#[ignore = "restructures the caller's cgroup, adds nftables tables and edits /etc/hosts; run in a privileged container"]
+async fn a_server_that_resolves_later_gets_the_policy_in_place() {
+    const HOST: &str = "aurcache-retry-probe.invalid";
+    let hierarchy = Hierarchy::prepare().expect("preparing the cgroup hierarchy");
+    let table = Table::for_worker("7e7a");
+    let server = ServerHosts {
+        repo: Some(Endpoint {
+            host: HOST.to_string(),
+            port: 8081,
+        }),
+        protocol: None,
+    };
+    let network = BuildNetwork::install(Mode::Auto, table.clone(), Some(&hierarchy), server);
+    assert!(
+        matches!(
+            network.status().await,
+            Status::Unprotected(Cause::ServerUnresolved(_))
+        ),
+        "{:?}",
+        network.status().await
+    );
+
+    let hosts = Path::new("/etc/hosts");
+    let before = std::fs::read_to_string(hosts).expect("reading /etc/hosts");
+    std::fs::write(hosts, format!("{before}\n127.0.0.9 {HOST}\n")).expect("writing /etc/hosts");
+    network.retry().await;
+    std::fs::write(hosts, &before).expect("restoring /etc/hosts");
+    assert_eq!(network.status().await, Status::Enforced);
+    assert!(nft_lists(&["table", "inet", table.name()]));
+}
+
 /// Workers sharing a network namespace each keep a table of their own: one
 /// starting leaves the other's in place.
 #[tokio::test]
@@ -826,11 +1006,11 @@ async fn a_worker_starting_leaves_anothers_table_alone() {
     let first = Table::for_worker("f125");
     let second = Table::for_worker("5ec0d");
     let install = |table: &Table| enforced(table.clone(), &hierarchy, ServerHosts::default());
-    let _first = install(&first);
-    let _second = install(&second);
+    let _first = install(&first).await;
+    let _second = install(&second).await;
     assert!(nft_lists(&["table", "inet", first.name()]));
     assert!(nft_lists(&["table", "inet", second.name()]));
     // A restart makes its own table afresh, and only its own.
-    let _first = install(&first);
+    let _first = install(&first).await;
     assert!(nft_lists(&["table", "inet", second.name()]));
 }

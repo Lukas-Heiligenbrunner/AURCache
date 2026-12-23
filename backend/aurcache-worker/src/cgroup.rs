@@ -41,14 +41,16 @@
 //!    `Delegate=yes` so systemd hands the subtree over rather than managing it.
 //!
 //! Where the hierarchy cannot be prepared, builds report no figure, and the
-//! network policy, which matches builds on their cgroups, cannot be put in
-//! place: unless `WORKER_BUILD_FIREWALL=0` turns it off, the worker then takes
-//! no builds.
+//! network policy, which matches builds on their cgroups, cannot be applied:
+//! builds run without it, unless `WORKER_BUILD_FIREWALL=required` has the
+//! worker take none. Limits are best effort: where they cannot be applied,
+//! builds run without them, and their logs say so.
 
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Where cgroup v2 is mounted. Fixed by convention and by systemd.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -56,15 +58,125 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// The leaf the worker moves itself into so its own cgroup can host children.
 const SELF_LEAF: &str = "worker";
 
+/// What gives a worker a cgroup subtree of its own, which the builds' limits
+/// and the build network policy need.
+pub const CGROUP_FIX: &str = "Run the worker's container with `privileged: true`, or set \
+     `Delegate=yes` on a native worker's unit. The host must use cgroup v2.";
+
+/// The documentation of the build limits.
+pub const LIMITS_LINK: &str =
+    "https://lukas-heiligenbrunner.github.io/AURCache/docs/workers/split-chroot#resource-limits";
+
+/// The line that the log of a build gets when it runs without `what`, such as
+/// [`describe_missing`] names it, with the fix and the link.
+#[must_use]
+pub fn build_log_line(what: &str) -> String {
+    format!("[worker] limits: this build runs without {what}. {CGROUP_FIX} See {LIMITS_LINK}\n")
+}
+
+/// One limit, which one file of a cgroup holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// `memory.max`.
+    Memory,
+    /// `memory.swap.max`.
+    Swap,
+    /// `cpu.max`.
+    Cpu,
+}
+
+impl Limit {
+    const ALL: [Self; 3] = [Self::Memory, Self::Swap, Self::Cpu];
+
+    /// Whether `limits` sets it.
+    #[must_use]
+    pub const fn is_set(self, limits: &BuildLimits) -> bool {
+        match self {
+            Self::Memory => limits.memory_max.is_some(),
+            Self::Swap => limits.swap_max.is_some(),
+            Self::Cpu => limits.cpus.is_some(),
+        }
+    }
+
+    /// Whether `after` gives it another value than `before`.
+    #[must_use]
+    pub fn is_changed(self, before: &BuildLimits, after: &BuildLimits) -> bool {
+        match self {
+            Self::Memory => before.memory_max != after.memory_max,
+            Self::Swap => before.swap_max != after.swap_max,
+            Self::Cpu => before.cpus != after.cpus,
+        }
+    }
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Memory => "memory",
+            Self::Swap => "swap",
+            Self::Cpu => "CPU",
+        })
+    }
+}
+
+/// A limit that a cgroup could not take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dropped {
+    pub limit: Limit,
+    /// Why, as the kernel or the filesystem said it.
+    pub error: String,
+}
+
+/// Whose limits: one build's, or all builds' together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Build,
+    Total,
+}
+
+/// The `dropped` limits of `scope`, as a build runs without them: `its CPU
+/// limit (why)`, `the total swap limit (why)`.
+#[must_use]
+pub fn describe_missing(scope: Scope, dropped: &[Dropped]) -> String {
+    let owner = match scope {
+        Scope::Build => "its",
+        Scope::Total => "the total",
+    };
+    dropped
+        .iter()
+        .map(|d| format!("{owner} {} limit ({})", d.limit, d.error))
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+/// A new build's cgroup, and the limits that it could not take.
+pub struct Created {
+    pub cgroup: BuildCgroup,
+    /// Left out: the build runs without them.
+    pub dropped: Vec<Dropped>,
+}
+
+/// Why a build's cgroup did not come out of one attempt.
+enum Attempt {
+    /// One limit could not be applied.
+    Limit(Dropped),
+    /// The cgroup itself could not be made.
+    Cgroup(anyhow::Error),
+}
+
 /// The cgroup holding every build, where the total limits go.
 const BUILDS_DIR: &str = "builds";
 
 /// The prepared cgroup the worker creates each build's cgroup under.
+#[derive(Clone)]
 pub struct Hierarchy {
     /// The worker's own cgroup, holding [`SELF_LEAF`] and [`BUILDS_DIR`].
     base: PathBuf,
     /// `base/builds`, the parent of every build's cgroup.
     builds: PathBuf,
+    /// The totals that the last [`Self::apply_total`] set but could not
+    /// apply.
+    missing_totals: Arc<Mutex<Vec<Dropped>>>,
 }
 
 impl Hierarchy {
@@ -88,7 +200,7 @@ impl Hierarchy {
         }
 
         let builds = base.join(BUILDS_DIR);
-        let hierarchy = Self { base, builds };
+        let hierarchy = Self::at(base, builds);
         enable_controller(&hierarchy.base, "memory")?;
         // In this order: a controller can only be enabled for `builds/`'s
         // children once `builds/` itself has it from the level above.
@@ -96,6 +208,15 @@ impl Hierarchy {
             .with_context(|| format!("creating {}", hierarchy.builds.display()))?;
         enable_controller(&hierarchy.builds, "memory")?;
         Ok(hierarchy)
+    }
+
+    /// The hierarchy of the worker's cgroup `base`, its builds under `builds`.
+    pub(crate) fn at(base: PathBuf, builds: PathBuf) -> Self {
+        Self {
+            base,
+            builds,
+            missing_totals: Arc::default(),
+        }
     }
 
     /// Enable the `cpu` controller for the builds, which `cpu.max` needs.
@@ -112,15 +233,50 @@ impl Hierarchy {
         enable_controller(&self.builds, "cpu")
     }
 
-    /// Apply the limits for all builds together, on `builds/`.
+    /// Apply the limits for all builds together, on `builds/`, each apart
+    /// from the others.
     ///
     /// At startup, and again whenever the server delivers different totals:
     /// they bound what the builds already running use between them, so a
     /// change takes effect at once. Unset limits are written as `max`, so
     /// removing one really removes it rather than leaving the previous value
     /// in place.
-    pub fn apply_total(&self, limits: &BuildLimits) -> Result<()> {
-        write_limits(&self.builds, limits, UnsetLimit::Reset)
+    ///
+    /// Returns what could not be written, unset limits included. The set
+    /// ones are [`Self::missing_totals`] until the next call.
+    pub fn apply_total(&self, limits: &BuildLimits) -> Vec<Dropped> {
+        let dropped: Vec<Dropped> = Limit::ALL
+            .into_iter()
+            .filter_map(|limit| {
+                let applied = if limit == Limit::Cpu && limits.cpus.is_some() {
+                    self.enable_cpu()
+                } else {
+                    Ok(())
+                };
+                let applied = applied
+                    .and_then(|()| write_limit(&self.builds, limits, limit, UnsetLimit::Reset));
+                let error = format!("{:#}", applied.err()?);
+                Some(Dropped { limit, error })
+            })
+            .collect();
+        *self
+            .missing_totals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = dropped
+            .iter()
+            .filter(|d| d.limit.is_set(limits))
+            .cloned()
+            .collect();
+        dropped
+    }
+
+    /// The totals that are set but not applied, which builds run without.
+    #[must_use]
+    pub fn missing_totals(&self) -> Vec<Dropped> {
+        self.missing_totals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// How many times the total memory limit has been reached, from
@@ -156,25 +312,59 @@ impl Hierarchy {
         Ok(BuildCgroup { dir })
     }
 
-    /// Create the cgroup for one build, with `limits` applied.
+    /// Create the cgroup for one build, with each of `limits` that can be
+    /// applied. A limit that it cannot take is left out, and the others kept.
     ///
-    /// A limit that cannot be applied fails this, and with it the build: a
-    /// configured limit is there to keep one build from taking the machine
-    /// down, and running without it is the outcome it exists to prevent.
-    pub fn for_build(&self, build_id: i32, limits: &BuildLimits) -> Result<BuildCgroup> {
+    /// # Errors
+    /// When the cgroup itself cannot be made.
+    pub fn for_build(&self, build_id: i32, limits: &BuildLimits) -> Result<Created> {
+        let mut applied = *limits;
+        let mut dropped = Vec::new();
+        // Each failure takes a limit out, so this ends.
+        loop {
+            match self.try_for_build(build_id, &applied) {
+                Ok(cgroup) => return Ok(Created { cgroup, dropped }),
+                Err(Attempt::Limit(d)) => {
+                    applied = applied.without(d.limit);
+                    dropped.push(d);
+                }
+                Err(Attempt::Cgroup(e)) => return Err(e),
+            }
+        }
+    }
+
+    /// Create the cgroup for one build, with all of `limits`. A cgroup that
+    /// cannot take one is removed again.
+    fn try_for_build(&self, build_id: i32, limits: &BuildLimits) -> Result<BuildCgroup, Attempt> {
         let dir = self.builds.join(format!("build-{build_id}"));
         // A cgroup left by a previous attempt at the same build is empty by
         // now; removing it is what keeps `memory.peak` about this attempt.
         let _ = remove_cgroup_tree(&dir);
-        // On demand rather than only at startup: a CPU limit can arrive from
-        // the server long after the worker started without one, and `cpu.max`
-        // cannot be written until the controller is on. A no-op once it is.
-        if limits.cpus.is_some() {
-            self.enable_cpu()?;
-        }
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("creating {}", dir.display()))
+            .map_err(Attempt::Cgroup)?;
         let cgroup = BuildCgroup { dir };
-        write_limits(&cgroup.dir, limits, UnsetLimit::Preserve)?;
+        for limit in Limit::ALL {
+            if !limit.is_set(limits) {
+                continue;
+            }
+            // On demand rather than only at startup: a CPU limit can arrive
+            // from the server long after the worker started without one, and
+            // `cpu.max` cannot be written until the controller is on. A no-op
+            // once it is.
+            let enabled = match limit {
+                Limit::Cpu => self.enable_cpu(),
+                Limit::Memory | Limit::Swap => Ok(()),
+            };
+            enabled
+                .and_then(|()| write_limit(&cgroup.dir, limits, limit, UnsetLimit::Preserve))
+                .map_err(|e| {
+                    Attempt::Limit(Dropped {
+                        limit,
+                        error: format!("{e:#}"),
+                    })
+                })?;
+        }
         Ok(cgroup)
     }
 }
@@ -228,6 +418,17 @@ impl BuildLimits {
     pub const fn is_empty(&self) -> bool {
         self.memory_max.is_none() && self.swap_max.is_none() && self.cpus.is_none()
     }
+
+    /// These limits, less `limit`.
+    #[must_use]
+    pub const fn without(mut self, limit: Limit) -> Self {
+        match limit {
+            Limit::Memory => self.memory_max = None,
+            Limit::Swap => self.swap_max = None,
+            Limit::Cpu => self.cpus = None,
+        }
+        self
+    }
 }
 
 /// The scheduler period `cpu.max` is expressed against, in microseconds. The
@@ -249,41 +450,52 @@ pub struct BuildCgroup {
     dir: PathBuf,
 }
 
-/// Write `limits` into a cgroup. Everything placed in it afterwards -- a build
-/// and the container nspawn keeps in it, or every build under `builds/` -- is
-/// bound by them.
+/// Write `limit` of `limits` into a cgroup. Everything placed in it
+/// afterwards -- a build and the container nspawn keeps in it, or every build
+/// under `builds/` -- is bound by it.
 ///
 /// `UnsetLimit::Reset` writes `max` for a limit that is not configured. A build's
 /// cgroup is new, where every file already says `max`, so it has nothing to
 /// reset; `builds/` outlives the worker process and would otherwise keep a
 /// limit from a previous run's configuration.
-fn write_limits(dir: &Path, limits: &BuildLimits, unset: UnsetLimit) -> Result<()> {
-    let value = |limit: Option<String>| match limit {
-        Some(v) => Some(v),
-        None if unset == UnsetLimit::Reset => Some("max".to_string()),
-        None => None,
+fn write_limit(dir: &Path, limits: &BuildLimits, limit: Limit, unset: UnsetLimit) -> Result<()> {
+    match limit {
+        Limit::Memory => write_memory(dir, limits, unset),
+        Limit::Swap => write_swap(dir, limits, unset),
+        Limit::Cpu => write_cpu(dir, limits, unset),
+    }
+}
+
+/// `memory.max`; see [`write_limit`].
+fn write_memory(dir: &Path, limits: &BuildLimits, unset: UnsetLimit) -> Result<()> {
+    let Some(value) = unset.bytes(limits.memory_max) else {
+        return Ok(());
     };
-    if let Some(v) = value(limits.memory_max.map(|b| b.to_string())) {
-        fs::write(dir.join("memory.max"), v)
-            .with_context(|| format!("setting memory.max in {}", dir.display()))?;
-    }
-    if let Some(v) = value(limits.swap_max.map(|b| b.to_string())) {
-        match fs::write(dir.join("memory.swap.max"), v) {
-            Ok(()) => {}
-            // No swap accounting in this kernel: nothing to limit it with, and
-            // refusing every build over it would help no one.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::debug!(
-                    "no memory.swap.max in {}; swap is not limited",
-                    dir.display()
-                );
-            }
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("setting memory.swap.max in {}", dir.display()));
-            }
+    fs::write(dir.join("memory.max"), value)
+        .with_context(|| format!("setting memory.max in {}", dir.display()))
+}
+
+/// `memory.swap.max`; see [`write_limit`].
+fn write_swap(dir: &Path, limits: &BuildLimits, unset: UnsetLimit) -> Result<()> {
+    let Some(value) = unset.bytes(limits.swap_max) else {
+        return Ok(());
+    };
+    match fs::write(dir.join("memory.swap.max"), value) {
+        // No swap accounting in this kernel: nothing to limit it with, and
+        // refusing every build over it would help no one.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(
+                "no memory.swap.max in {}; swap is not limited",
+                dir.display()
+            );
+            Ok(())
         }
+        written => written.with_context(|| format!("setting memory.swap.max in {}", dir.display())),
     }
+}
+
+/// `cpu.max`; see [`write_limit`].
+fn write_cpu(dir: &Path, limits: &BuildLimits, unset: UnsetLimit) -> Result<()> {
     match limits.cpus {
         Some(cpus) => fs::write(dir.join("cpu.max"), cpu_max(cpus)).with_context(|| {
             format!(
@@ -307,6 +519,17 @@ fn write_limits(dir: &Path, limits: &BuildLimits, unset: UnsetLimit) -> Result<(
 enum UnsetLimit {
     Preserve,
     Reset,
+}
+
+impl UnsetLimit {
+    /// What to write for a limit of `bytes`, if anything.
+    fn bytes(self, bytes: Option<u64>) -> Option<String> {
+        match (bytes, self) {
+            (Some(bytes), _) => Some(bytes.to_string()),
+            (None, Self::Reset) => Some("max".to_string()),
+            (None, Self::Preserve) => None,
+        }
+    }
 }
 
 /// Which limit an OOM kill in a build came from.
@@ -532,7 +755,7 @@ fn parse_event(raw: &str, wanted: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -567,12 +790,178 @@ mod tests {
         assert_eq!(OomCause::classify(0, 0), OomCause::Elsewhere);
     }
 
+    /// Write every limit into `dir`.
+    fn write_all(dir: &Path, limits: &BuildLimits, unset: UnsetLimit) {
+        for limit in Limit::ALL {
+            write_limit(dir, limits, limit, unset).unwrap();
+        }
+    }
+
+    /// Make `file` in `dir` a directory that holds a file, which nothing can
+    /// write to, and which clearing a build's cgroup leaves in place.
+    fn unwritable(dir: &Path, file: &str) {
+        fs::create_dir_all(dir.join(file)).unwrap();
+        fs::write(dir.join(file).join("kept"), "").unwrap();
+    }
+
+    fn limits_of(dropped: &[Dropped]) -> Vec<Limit> {
+        dropped.iter().map(|d| d.limit).collect()
+    }
+
+    /// A hierarchy in a plain directory, which stands in for cgroupfs, whose
+    /// cpu controller cannot be enabled: its `cgroup.subtree_control` is a
+    /// directory, which nothing can write.
+    pub(crate) fn without_cpu(root: &Path) -> Hierarchy {
+        let hierarchy = Hierarchy::at(root.to_path_buf(), root.join(BUILDS_DIR));
+        fs::create_dir_all(root.join("cgroup.subtree_control")).unwrap();
+        fs::create_dir_all(hierarchy.builds_dir()).unwrap();
+        hierarchy
+    }
+
+    fn memory_and_cpus() -> BuildLimits {
+        BuildLimits {
+            memory_max: Some(1024 * 1024 * 1024),
+            swap_max: Some(0),
+            cpus: Some(2.0),
+        }
+    }
+
+    /// A build whose CPU limit cannot be applied keeps its memory limit, and
+    /// says which it runs without.
+    #[test]
+    fn a_build_runs_without_only_the_limits_it_cannot_take() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hierarchy = without_cpu(tmp.path());
+        let created = hierarchy.for_build(7, &memory_and_cpus()).unwrap();
+        let [dropped] = created.dropped.as_slice() else {
+            panic!("{:?}", created.dropped);
+        };
+        assert_eq!(dropped.limit, Limit::Cpu);
+        assert!(dropped.error.contains("cpu controller"), "{dropped:?}");
+        let dir = hierarchy.builds_dir().join("build-7");
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.max")).unwrap(),
+            "1073741824"
+        );
+        assert!(!dir.join("cpu.max").exists());
+        assert!(
+            describe_missing(Scope::Build, &created.dropped)
+                .starts_with("its CPU limit (enabling the cpu controller in "),
+            "{}",
+            describe_missing(Scope::Build, &created.dropped)
+        );
+    }
+
+    /// A build whose memory limit cannot be applied keeps its CPU limit.
+    #[test]
+    fn a_build_keeps_its_cpu_limit_without_its_memory_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hierarchy = Hierarchy::at(tmp.path().to_path_buf(), tmp.path().join(BUILDS_DIR));
+        let dir = hierarchy.builds_dir().join("build-7");
+        unwritable(&dir, "memory.max");
+        let created = hierarchy.for_build(7, &memory_and_cpus()).unwrap();
+        assert_eq!(limits_of(&created.dropped), [Limit::Memory]);
+        assert!(
+            created.dropped[0].error.contains("setting memory.max"),
+            "{:?}",
+            created.dropped
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("cpu.max")).unwrap(),
+            "200000 100000"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("memory.swap.max")).unwrap(),
+            "0"
+        );
+    }
+
+    /// The line for a build's log names each limit that the build runs
+    /// without, and why, with the fix and the link.
+    #[test]
+    fn a_build_log_line_says_which_limits_are_missing() {
+        let dropped = |limit| Dropped {
+            limit,
+            error: "Permission denied".to_string(),
+        };
+        let both = [dropped(Limit::Memory), dropped(Limit::Cpu)];
+        assert_eq!(
+            build_log_line(&describe_missing(Scope::Build, &both)),
+            format!(
+                "[worker] limits: this build runs without its memory limit (Permission \
+                 denied) and its CPU limit (Permission denied). {CGROUP_FIX} See \
+                 {LIMITS_LINK}\n"
+            )
+        );
+        assert_eq!(
+            build_log_line(&describe_missing(Scope::Total, &[dropped(Limit::Swap)])),
+            format!(
+                "[worker] limits: this build runs without the total swap limit \
+                 (Permission denied). {CGROUP_FIX} See {LIMITS_LINK}\n"
+            )
+        );
+    }
+
+    /// A cgroup that cannot be made fails the build, whatever its limits.
+    #[test]
+    fn a_cgroup_that_cannot_be_made_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hierarchy = Hierarchy::at(tmp.path().to_path_buf(), tmp.path().join(BUILDS_DIR));
+        // `builds/` is a file, where no cgroup can be made.
+        fs::write(hierarchy.builds_dir(), "").unwrap();
+        for limits in [BuildLimits::default(), memory_and_cpus()] {
+            assert!(hierarchy.for_build(7, &limits).is_err(), "{limits:?}");
+        }
+    }
+
+    /// A total that cannot be applied is left out alone, and builds learn
+    /// that they run without it until the next totals apply.
+    #[test]
+    fn a_total_runs_without_only_the_limits_it_cannot_take() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hierarchy = without_cpu(tmp.path());
+        let dropped = hierarchy.apply_total(&memory_and_cpus());
+        assert_eq!(limits_of(&dropped), [Limit::Cpu]);
+        assert_eq!(hierarchy.missing_totals(), dropped);
+        assert_eq!(
+            fs::read_to_string(hierarchy.builds_dir().join("memory.max")).unwrap(),
+            "1073741824"
+        );
+        assert!(hierarchy.apply_total(&BuildLimits::default()).is_empty());
+        assert!(hierarchy.missing_totals().is_empty());
+    }
+
+    /// A total memory limit whose swap limit cannot be applied keeps its RAM
+    /// cap, and builds learn that only the swap limit is missing.
+    #[test]
+    fn a_total_keeps_its_ram_cap_without_its_swap_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hierarchy = Hierarchy::at(tmp.path().to_path_buf(), tmp.path().join(BUILDS_DIR));
+        unwritable(hierarchy.builds_dir(), "memory.swap.max");
+        let total = memory_and_cpus().without(Limit::Cpu);
+        let dropped = hierarchy.apply_total(&total);
+        assert_eq!(limits_of(&dropped), [Limit::Swap]);
+        assert_eq!(hierarchy.missing_totals(), dropped);
+        assert_eq!(
+            fs::read_to_string(hierarchy.builds_dir().join("memory.max")).unwrap(),
+            "1073741824"
+        );
+        assert!(
+            describe_missing(Scope::Total, &dropped).starts_with("the total swap limit ("),
+            "{dropped:?}"
+        );
+        // Reset, an unset swap limit fails as well, but no build misses it.
+        let dropped = hierarchy.apply_total(&BuildLimits::default());
+        assert_eq!(limits_of(&dropped), [Limit::Swap]);
+        assert!(hierarchy.missing_totals().is_empty());
+    }
+
     /// Limits land in the files the kernel reads them from. A plain directory
     /// stands in for cgroupfs.
     #[test]
     fn limits_are_written_where_the_kernel_reads_them() {
         let tmp = tempfile::tempdir().unwrap();
-        write_limits(
+        write_all(
             tmp.path(),
             &BuildLimits {
                 memory_max: Some(32 * 1024 * 1024 * 1024),
@@ -580,8 +969,7 @@ mod tests {
                 cpus: Some(6.0),
             },
             UnsetLimit::Preserve,
-        )
-        .unwrap();
+        );
         assert_eq!(
             fs::read_to_string(tmp.path().join("memory.max")).unwrap(),
             "34359738368"
@@ -596,12 +984,11 @@ mod tests {
         );
         // No limit, no file: the kernel's `max` stays in place.
         let unlimited = tempfile::tempdir().unwrap();
-        write_limits(
+        write_all(
             unlimited.path(),
             &BuildLimits::default(),
             UnsetLimit::Preserve,
-        )
-        .unwrap();
+        );
         assert!(!unlimited.path().join("memory.max").exists());
     }
 
@@ -614,7 +1001,7 @@ mod tests {
         fs::write(tmp.path().join("memory.swap.max"), "0").unwrap();
         fs::write(tmp.path().join("cpu.max"), "200000 100000").unwrap();
 
-        write_limits(tmp.path(), &BuildLimits::default(), UnsetLimit::Reset).unwrap();
+        write_all(tmp.path(), &BuildLimits::default(), UnsetLimit::Reset);
 
         assert_eq!(
             fs::read_to_string(tmp.path().join("memory.max")).unwrap(),
@@ -630,7 +1017,7 @@ mod tests {
         );
         // No cpu controller, no file: nothing is created where there was none.
         let bare = tempfile::tempdir().unwrap();
-        write_limits(bare.path(), &BuildLimits::default(), UnsetLimit::Reset).unwrap();
+        write_all(bare.path(), &BuildLimits::default(), UnsetLimit::Reset);
         assert!(!bare.path().join("cpu.max").exists());
     }
 

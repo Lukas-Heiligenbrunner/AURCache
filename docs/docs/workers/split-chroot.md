@@ -447,9 +447,20 @@ limit, only less efficiently.
 The limits are enforced with cgroups -- each build's own, under a `builds`
 cgroup that holds the total -- which need the same thing the build's memory
 figure does: a privileged container, or `Delegate=yes` on the systemd unit (the
-packaged unit has it). A worker that has limits configured
-but cannot enforce them **refuses every build** and says so at startup, rather
-than running builds without the limits it was given.
+packaged unit has it). The host must use cgroup v2. Limits are best effort. A
+worker that cannot enforce a limit runs builds without it, and keeps the
+limits that it can enforce: a worker whose `cpu` controller cannot be enabled
+still applies the memory limits, and a memory limit whose swap limit cannot be
+written still caps the RAM. The worker says at startup which limits apply. It
+adds a line to the log of each build that runs without one of its limits or
+without a total, with the limit, the fix and a link here.
+
+When AURCache sends a limit that the worker cannot enforce at that time, the
+worker refuses it, and the previous value stands. This is any limit on a
+worker without a cgroup per build, a CPU limit where the `cpu` controller
+cannot be enabled, and a changed total that does not apply. A build's own
+limit can also fail only when the build starts. That build then runs without
+it, and its log says so.
 
 The [Docker worker](./docker.md) keeps its own `CPU_LIMIT` (milli-CPUs) and
 `MEMORY_LIMIT` (MB, negative for unlimited). Like the settings above, they are
@@ -627,11 +638,13 @@ by the next build without a restart. A destination beyond a router -- the
 internet, through the default route -- is on none of those prefixes, and stays
 reachable. A name in the allowlist that does not resolve is left out, and the
 build's log says so. The server's hosts -- the repository's, and the one in
-`AURCACHE_URL` -- are resolved, and the worker's links read, at startup too,
-and a worker that fails at either then takes no builds. Builds only add to
-what they make local, so an address that the server's hosts no longer have,
-or a prefix that the worker no longer has, stays refused until the worker
-restarts.
+`AURCACHE_URL` -- are resolved, and the worker's links read, at startup too.
+If either fails, builds run without the policy, and the worker tries again
+every ten minutes while no build runs (see
+[below](#when-the-policy-cannot-be-applied)).
+Builds only add to what they make local, so an address that the server's
+hosts no longer have, or a prefix that the worker no longer has, stays
+refused until the worker restarts.
 
 The rules match the build's cgroup, which holds everything the build runs,
 root in its containers included, from before the first of it starts; the
@@ -647,25 +660,20 @@ builds can have the same id, and each would refuse the other's build its own
 listeners. With `WORKER_BUILD_FIREWALL=0` a worker removes its table, so no
 earlier run's rules hold its builds.
 
-A build whose rules cannot be put in place does not run. A worker that cannot
-put the policy in place at all takes no builds: one that cannot match builds
-by their cgroup (a container that is not privileged, a unit without
-`Delegate=yes`, a kernel that takes no `socket cgroupv2` rule, before Linux
-5.13, or one that cannot match it from the worker container's own cgroup
-namespace), or that has no `nft` or no permission. It stays online but claims
-none, so they go to other workers, and its log says why at startup and every
-ten minutes.
-
-Matching from a container's own cgroup namespace needs Linux 6.11 or a
-stable kernel with its fix; on an older one, run the worker's container with
-`cgroup: host` (`--cgroupns=host`), as the compose files here do. The
-[design](https://github.com/Lukas-Heiligenbrunner/AURCache/blob/master/design/implemented/build-network.md#where-builds-cannot-be-matched-by-cgroup) says why, and what that
-costs.
+Where the worker cannot apply the policy, builds run without it, with the
+server and your network open to them. The worker says so in its log, and in
+the log of each build that runs without it, with how to fix the cause. Its
+page in AURCache shows the warning once a build runs without the policy (see
+[When the policy cannot be applied](#when-the-policy-cannot-be-applied)).
+With `WORKER_BUILD_FIREWALL=required`, such a worker takes no builds instead:
+it stays online but claims none, so they go to other workers, and its log
+says why at startup and every ten minutes.
 
 There is no fallback that matches the build user instead: it would leave out
 root in the build's container, which is where code left by a dependency runs.
-Setting `WORKER_BUILD_FIREWALL=0` builds without the policy, with the server
-and your network open to every build.
+Setting `WORKER_BUILD_FIREWALL=0` builds without the policy on purpose. The
+worker then warns once at startup, with how to turn the policy on, and the
+build logs and the worker's page say nothing.
 
 A native worker upgraded from a release that firewalled builds with
 `iptables` keeps that release's rule, which refuses the build user the
@@ -676,7 +684,7 @@ allows; `iptables -S OUTPUT` (and `ip6tables -S OUTPUT`) show it, and
 | Variable | Type | Description | Default |
 |---|---|---|---|
 | `WORKER_BUILD_ALLOW` | List | Local destinations that every build on this worker may reach, TCP and UDP, as `host:port` separated by commas (an IPv6 address in brackets: `[fd00::5]:3632`; a link-local one with a zone, `[fe80::1%eth0]:22`, is refused) | none |
-| `WORKER_BUILD_FIREWALL` | Boolean | `0` puts no network policy on builds | on |
+| `WORKER_BUILD_FIREWALL` | Mode | `0` (or `false`, `no`, `off`) puts no network policy on builds. `auto` (or `1`, `true`, `yes`, `on`) applies it where the worker can, and elsewhere builds run without it, with a warning. `required` applies it, and where the worker cannot, the worker takes no builds. Any other value reads as `auto`, with a warning that lists the values above | `auto` |
 
 Both are this machine's alone; AURCache cannot set them.
 
@@ -719,8 +727,10 @@ What the policy does not cover:
 - **A NAT64 translator** translates to whatever IPv4 address a build names,
   local ones included, unless it refuses them itself.
 - **`flush ruleset`**, which many nftables configurations start with, removes
-  the worker's table: running builds go unrestricted, and new ones fail until
-  you restart the worker.
+  the worker's table: running builds go unrestricted, and the next builds run
+  without the policy, with the warning, until you restart the worker. With
+  `WORKER_BUILD_FIREWALL=required`, the next build fails instead, and the
+  worker takes no more builds until you restart it.
 
 If a build needs a [distcc](https://www.distcc.org/) helper, a git server or a
 cache on your network, add it to `WORKER_BUILD_ALLOW`. A distccd that builds
@@ -729,6 +739,53 @@ reach runs any build's compilers, so make its helpers dedicated machines, with
 
 The [Docker worker](./docker.md#what-builds-can-reach-on-the-network) has no
 such policy yet.
+
+### When the policy cannot be applied
+
+A worker that cannot apply the policy logs a warning, and adds a line to the
+log of each build that runs without it. Its page in AURCache shows the warning
+once a build runs without the policy, not when the worker starts:
+
+```text
+[worker] network: this build runs without the build network policy. There is no cgroup per build to match builds by. Run the worker's container with `privileged: true`, or set `Delegate=yes` on a native worker's unit. The host must use cgroup v2. See https://lukas-heiligenbrunner.github.io/AURCache/docs/workers/split-chroot#when-the-policy-cannot-be-applied
+```
+
+The warning names one of these causes. Fix it, then restart the worker,
+unless the table says that the worker tries again by itself.
+
+| Cause | Fix |
+|---|---|
+| There is no cgroup per build | Run the worker's container with `privileged: true`, or set `Delegate=yes` on a native worker's unit. The host must use cgroup v2. |
+| nftables cannot name the builds' cgroup (its path has a `"` or a line break) | Run the worker in a cgroup whose path has neither, such as the unit that the package installs. |
+| `sudo` cannot run | Install sudo (the `sudo` package) on the worker. A native worker also needs the package's sudoers rule. |
+| `sudo nft` cannot run | Install nftables (the `nftables` package) on the worker. |
+| The kernel gives `nft` no nftables (`Protocol not supported`), as under qemu user-mode emulation | Run a worker of the build's own architecture instead of a worker under qemu emulation, on a kernel with nftables. See [Building for another architecture](#building-for-another-architecture). |
+| `nft` may not change the ruleset | Run the worker's container with `privileged: true`. A native worker needs the package's sudoers rule. |
+| `sudo` cannot become root: the kernel ignores its setuid bit (`"no new privileges" flag is set`, or the `nosuid` option) | Remove `NoNewPrivileges=` from the worker's unit, and the directives that imply it for a service that is not root, such as `SystemCallFilter=`. Remove `no-new-privileges` from the `security_opt` of the worker's container. Mount the filesystem that holds `sudo` without `nosuid`. |
+| nftables refused a rule on the builds' cgroup (`socket cgroupv2`) | Run Linux 5.13 or later and nftables 1.0.0 or later, with the kernel modules `nft_socket`, `nft_fib_inet` and `nft_reject_inet` available. |
+| A process in the builds' cgroup reached an address that the policy refuses | The kernel cannot match a build from the worker container's own cgroup namespace. Add `cgroup: host` to the worker's compose service (`--cgroupns=host` with `docker run`), as the compose files here do, or run Linux 6.11 or later, or a stable kernel with the fix (6.6.53 or later on 6.6). A Kubernetes pod cannot leave its cgroup namespace, so there the kernel must have the fix. |
+| The worker could not check that the policy holds a build's processes | Run the worker's container with `privileged: true` and `cgroup: host` (`--cgroupns=host` with `docker run`). Run a native worker as the unit that the package installs, which sets `Delegate=yes`. |
+| A host of the server does not resolve | Make sure that the worker can resolve the hosts in `AURCACHE_URL` and in the repository's address. The worker tries again every ten minutes while no build runs. |
+| The worker cannot read the addresses of its interfaces | The worker tries again every ten minutes while no build runs. If this stays, restart the worker. |
+| The worker's table is gone (something removed it, as `flush ruleset` does) | Keep other firewalls from removing the worker's table (a `flush ruleset` in their configuration does), then restart the worker. |
+
+A build whose rules do not load into a table that is there fails, and the
+next build gets its rules as usual. Only a table that is gone has the worker
+run builds without the policy.
+
+A worker that cannot apply the policy removes its table, so that the table
+holds no build without that build's own rules. If it cannot remove the
+table, it takes no builds, as the table would refuse them their repository.
+Its log then says that it could not remove its table `inet
+aurcache_worker_<id>`. Remove the table as root (`nft delete table inet
+aurcache_worker_<id>`), then restart the worker.
+
+The
+[design](https://github.com/Lukas-Heiligenbrunner/AURCache/blob/master/design/implemented/build-network.md#where-builds-cannot-be-matched-by-cgroup)
+says why the cgroup namespace matters, and what `cgroup: host` costs.
+
+To have a worker take no builds rather than run them without the policy, set
+`WORKER_BUILD_FIREWALL=required`.
 
 ## Server-side settings
 

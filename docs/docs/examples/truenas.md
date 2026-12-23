@@ -103,7 +103,7 @@ starts:
   unprivileged. Keep its `cgroup: host` too: without it, a kernel older than
   6.11 (or a stable one without the fix) cannot hold builds to the [network
   policy](../workers/split-chroot.md#what-builds-can-reach-on-the-network),
-  and the worker takes no builds.
+  and builds run without it.
 - **Enrollment needs nothing.** Server and worker share the `enroll` volume, so
   the worker auto-approves on first start — no token, no approval click.
 

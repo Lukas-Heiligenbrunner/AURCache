@@ -1,7 +1,7 @@
 # Build network policy
 
 Status: **Implemented** for the chroot worker; the Docker and Kubernetes
-executors and the follow-ups are not built · Last updated: 2026-11-23
+executors and the follow-ups are not built · Last updated: 2026-12-22
 
 What a build may connect to, on every executor.
 
@@ -93,8 +93,10 @@ fails at once rather than timing out. The worker lists each refusal with its
 destination in the build's log: a rule that refuses something the operator needs
 should be obvious to fix.
 
-The policy is on by default. `WORKER_BUILD_FIREWALL=0` still turns it off, for
-exotic setups.
+The policy is on by default. `WORKER_BUILD_FIREWALL` chooses what a worker
+does without it: `0` turns it off on purpose, `auto` (the default) builds
+without it where it cannot be applied and says so, and `required` takes no
+builds there (see *Failure*).
 
 ### What it still cannot cover
 
@@ -160,8 +162,10 @@ allowlist entry is logged and the entry skipped; the build still runs, and its
 log says which entry was left out.
 
 The server's hosts are resolved, and the host's links read, at startup as
-well, which must succeed: a worker that fails at either takes no builds.
-After that, each build only adds to the local sets, which every build shares:
+well, which must succeed for the policy to be in place. A worker that fails
+at either has no policy, and tries again every ten minutes while no build
+runs (see *Failure*). After that, each build only adds to the local sets,
+which every build shares:
 a lookup or a reading that fails or comes back short adds nothing and takes
 nothing away, so it cannot reopen anything to the builds running. The cost is
 that an address that the server's hosts no longer have, or a prefix that the
@@ -229,8 +233,9 @@ fill and remove only their own: a fixed name would have each worker's startup
 delete the others' rules. A table left by an earlier run matches the cgroups
 of that run's builds; once those are gone, as when the container or the unit
 restarts, it holds nothing. With `WORKER_BUILD_FIREWALL=0` a worker removes
-its own table anyway, so a `builds/` that outlived its last run is not held to
-that run's baseline. The table holds:
+its own table anyway, and so does one that builds without the policy, so a
+`builds/` that outlived its last run is not held to that run's baseline. The
+table holds:
 
 - **Static, at startup**, on `builds/`: rules 1, 4 and 5, which need no DNS.
   This is the baseline every build gets, even before its own rules load.
@@ -248,8 +253,9 @@ that run's baseline. The table holds:
   listeners can be let through and its refusals recorded as its own. Removed
   when the build ends.
 
-If a build's rules fail to load, the build is refused with that reason; it never
-runs with the baseline alone, which lacks the allowlist pacman needs. The rules
+A build never runs with the baseline alone, which lacks the allowlist pacman
+needs: if its rules fail to load, it is refused, or runs without the policy
+where the table is gone (see *Failure*). The rules
 come back from the blocking task that loads them inside the guard that
 removes them, so a build whose future is dropped mid-load still has them
 removed: the task runs to the end, and its unclaimed result is dropped.
@@ -265,8 +271,7 @@ docs say how to remove it.
 
 The policy holds a build by its cgroup, and nothing else tells a build from
 the worker. Where builds cannot be matched that way, the policy cannot be put
-in place, and the worker takes no builds (see *Failure*), naming the reason.
-That is:
+in place, and builds run without it (see *Failure*). That is:
 
 - no cgroup hierarchy (a container that is not privileged, a unit without
   `Delegate=yes`): no build cgroup exists to match;
@@ -299,9 +304,8 @@ namespace of its own from `systemd-nspawn`. The build user sees more, though:
 host's whole cgroup tree there, as on a native install. Where the namespace
 cannot be left, as in a Kubernetes pod, the kernel has to carry the fix.
 
-The worker's log says which of these to do: leave the cgroup namespace, run a
-kernel with the fix, or set `WORKER_BUILD_FIREWALL=0` and accept that builds
-reach the server and the local network.
+The worker's warning says which of these to do: leave the cgroup namespace,
+or run a kernel with the fix.
 
 There is no fallback that matches the build user's uid instead. It would hold
 the build user and not root in the build's container, which is where pacman
@@ -309,6 +313,7 @@ runs and where code left by a dependency runs as the build starts: the hole this
 policy exists to close. A worker that seemed protected would be worse than
 one that says it is not; and its refusals, shared by every build of the user,
 could not be reported per build, nor a build's own test listeners told apart.
+The fallback that the worker has applies no policy at all, and says so.
 
 ### Telling a build's own listeners apart
 
@@ -348,13 +353,69 @@ reading `dmesg`.
 
 ### Failure
 
-A build whose rules cannot be loaded is refused. A worker that cannot put the
-baseline in place at all (no `nft`, no permission, no match by cgroup, the
-server's hosts not resolving at startup) claims no builds, rather than running
-them without the policy: one it claimed would only fail, and be retried until
-its attempts ran out, while a worker that could build it waited. It stays
-online, and logs the reason at startup and every ten minutes; a build it holds
-anyway is refused with that reason.
+Each reason that the policy cannot be applied is a cause of its own: no
+cgroup per build, a builds' cgroup that nftables cannot name, no `sudo`, no
+`nft`, an
+`nft` without nftables (a kernel without it, or qemu user-mode emulation,
+which carries no netlink), an `nft` that may not change the ruleset, a
+`sudo` that cannot become root (no-new-privileges, or `nosuid`), a
+`socket cgroupv2` rule refused (before Linux 5.13), the startup check
+connecting or failing, the server's hosts not resolving, the host's links
+not readable, and the worker's table gone. The worker runs `sudo` and `nft`
+under `LC_ALL=C`, so that it reads their messages in English. A cause is
+recorded by its kind:
+one whose text changes from one attempt to the next, as a failed lookup's
+can, is not said or reported again. What the worker does then
+depends on `WORKER_BUILD_FIREWALL`. A value that names no mode, or that is
+not UTF-8, reads as `auto`, with a warning that lists the values it takes and
+links the documentation: it does not turn the policy off, and a typo must not
+stop a worker from building.
+
+**`auto`, the default: build without the policy, and say so.** An upgrade to
+a release with the policy must not stop a worker that built before it, with
+nobody there to see why. So the worker removes its table, as with `0`, and
+builds run as they did before the policy. Every warning starts with what
+builds can reach, then names the cause and how to fix it, with a link to the
+documentation. The worker logs it at startup, and adds a line naming the
+cause to the log of each build that runs without the policy, with the fix.
+Each such build reports it to the server, which shows it on the worker's
+page, until a report goes through: one build at a time claims the report, and
+gives it back if the report fails; nothing shows there before a build runs
+without the policy. Where the cause can go away
+by itself (the server's hosts, the links), the worker tries to put the policy
+in place again every ten minutes while no build runs: the baseline would hold
+a running build without its own rules.
+
+A worker that cannot remove its table takes no builds, as in `required`: the
+baseline would refuse them their repository. An `nft` that is missing, has no
+nftables, may not change the ruleset or cannot become root counts as removing
+it, as such an `nft` cannot have made a table either.
+
+A build whose rules fail to load into a table that is there fails, as it
+would in `required`: removing the table would also remove the rules of the
+builds that run. A table that is gone, as after a firewall reload that ran
+`flush ruleset`, has that build and the next ones run without the policy,
+with the warning. The worker does not make the table again: builds that
+still run lost their rules with the flush, and the baseline alone would
+refuse them their repository and their own listeners. A restart puts it in
+place.
+
+One lock covers the status and every change to the table but the removal of
+a build's own rules, so that a build reading the status and acting on it
+never interleaves with another build or with a new attempt. A build resolves
+its names before it takes the lock and reads the status again under it, so a
+slow lookup holds neither another build nor a reading of the status. The
+lookup and the load run in one task that ends even when the build is
+cancelled meanwhile; rules it loaded for a cancelled build are removed.
+
+**`required`: take no builds.** A worker that cannot put the baseline in
+place claims no builds, rather than running them without the policy: one it
+claimed would only fail, and be retried until its attempts ran out, while a
+worker that could build it waited. It stays online, and logs the reason with
+its fix at startup and every ten minutes; a build it holds anyway is refused
+with that reason, as is a build whose rules cannot be loaded. A table found
+gone fails the build at hand with the cause and its fix, and the worker then
+takes no builds until a restart puts the table in place again.
 
 ### Where the derived entries come from
 
@@ -387,6 +448,15 @@ elsewhere. Further tests check that a build cancelled while its rules load has
 them loaded and then removed (as `nft monitor` reports), that a build opened
 while another runs leaves that one refused the server's other ports, and that
 two workers' tables coexist in one network namespace.
+
+Further tests check what happens where the policy cannot be applied: a
+worker in auto mode without a cgroup removes the table that an earlier run
+left; with the table removed, as `flush ruleset` does, the next builds run
+without the policy in auto mode, telling the server until one report goes
+through, and in `required` the build at hand is refused and the worker takes
+no more; rules that fail to load into a table that is there
+fail their build alone; and a server's host that resolves only after startup
+has the next attempt put the policy in place.
 
 The script runs them a second time in a container with the host's cgroup
 namespace (`--cgroupns=host`), as the compose files run the worker.
