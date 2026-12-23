@@ -36,7 +36,7 @@ async fn main() -> Result<()> {
     aurcache_worker_core::init_tracing();
 
     let core = config::core_from_env();
-    let cfg = Config::from_env(&core.settings)?.ok_or_else(|| {
+    let mut cfg = Config::from_env(&core.settings).ok_or_else(|| {
         anyhow!(
             "BUILD_ARTIFACT_DIR is not set. The Docker worker binds a host directory into each \
              build container and cannot infer that path: set it to a directory the Docker \
@@ -45,15 +45,23 @@ async fn main() -> Result<()> {
     })?;
 
     make_private(&cfg.dirs);
-    if let Some(files) = &cfg.credential {
-        // Once now, so that a key that ssh-agent will not take stops the
-        // worker here and not its first build.
-        files.load().await?;
-        tracing::info!(
-            "Builds fetch their sources with the SSH key {}, as the default key; it stays \
-             with this worker, in an ssh-agent started for each build",
-            files.key.display()
-        );
+    if let Some(files) = cfg.credential.take() {
+        // Once now, so that a key that the worker cannot use is left out
+        // here, and does not fail every build.
+        cfg.credential = match config::usable(files).await {
+            Ok(files) => {
+                tracing::info!(
+                    "Builds fetch their sources with the SSH key {}, as the default key. The \
+                     key stays with this worker, in an ssh-agent that it starts for each build",
+                    files.key.display()
+                );
+                Some(files)
+            }
+            Err(unused) => {
+                tracing::warn!("{unused}");
+                None
+            }
+        };
     }
     let identity = Identity::load_or_create(&core.data_dir)?;
     let executor = DockerExecutor::connect(cfg, identity.tag().to_string()).await?;

@@ -221,7 +221,10 @@ fn make(spec: &BuildSpec, work: &Work) -> Result<Made, Failed> {
     // As root, with no process of the build user's anywhere. The link is
     // taken first, before anything of the job's runs, so whatever connects
     // is the worker's exec.
-    let link = spec.ssh.as_ref().map(|_| take_link(&scratch)).transpose()?;
+    let link = match &spec.ssh {
+        Some(_) => take_link(&scratch)?,
+        None => None,
+    };
     let spare = link
         .as_ref()
         .map_or(Spare::Nothing, |link| Spare::Link { pid: link.pid });
@@ -283,24 +286,28 @@ fn make(spec: &BuildSpec, work: &Work) -> Result<Made, Failed> {
     })
 }
 
-/// Listen for the worker's link and take it, once the image is known to
-/// have the ssh that the build's git runs.
-fn take_link(scratch: &Scratch) -> Result<Link, Failed> {
+/// What the build log says when the image has no ssh for the build's git.
+const NO_SSH: &str = "The builder image has no ssh, so this build goes ahead without the \
+                      worker's SSH key. To give builds the key, install openssh in the builder \
+                      image. If not, unset WORKER_GIT_SSH_KEY and WORKER_SSH_KNOWN_HOSTS on the \
+                      worker.";
+
+/// Listen for the worker's link and take it. `None` when the image has no
+/// ssh that the build's git can run, which the build log says: the build
+/// then goes ahead without the key, so that such an image still builds what
+/// needs no key.
+fn take_link(scratch: &Scratch) -> Result<Option<Link>, Failed> {
     let has_ssh = user::PATH
         .split(':')
         .any(|dir| Path::new(dir).join("ssh").is_file());
     if !has_ssh {
-        return Err(Failed {
-            step: SetupStep::Credential,
-            message: "the builder image has no ssh, which builds given the worker's SSH key \
-                      need: use an image with openssh (a newer aurcache-builder-v2, or install \
-                      it in BUILDER_IMAGE)"
-                .to_string(),
-        });
+        run::say(NO_SSH);
+        return Ok(None);
     }
     Listening::open(scratch)
         .map_err(at(SetupStep::Credential))?
         .accept(LINK_WAIT)
+        .map(Some)
         .map_err(at(SetupStep::Credential))
 }
 
