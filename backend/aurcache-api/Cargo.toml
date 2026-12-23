@@ -20,6 +20,8 @@ aurcache-deps = {path = "../aurcache-deps"}
 
 rocket = { version = "0.5.1", features = ["mtls", "json"] }
 rocket_oauth2 = "0.5.0"
+# For `tls::install_provider`, on the aws-lc-rs that reqwest already brings.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 utoipa = { workspace = true }
 utoipa-redoc = { version = "7.0.0", features = ["rocket"] }
 utoipa-scalar = { version = "0.4.0", features = ["rocket"] }

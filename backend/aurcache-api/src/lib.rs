@@ -18,6 +18,7 @@ mod settings;
 pub mod spa;
 mod ssh;
 mod stats;
+pub mod tls;
 pub mod ui_cache;
 mod upload;
 mod utils;
