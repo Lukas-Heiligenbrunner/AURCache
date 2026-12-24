@@ -29,4 +29,4 @@ serde_json = {workspace = true}
 
 [dev-dependencies]
 aurcache-db = { path = "../aurcache-db", features = ["testing"] }
-git2 = { version = "0.21.0", features = ["https", "vendored-openssl"] }
+git2 = { version = "0.22.0", features = ["https", "vendored-openssl"] }
