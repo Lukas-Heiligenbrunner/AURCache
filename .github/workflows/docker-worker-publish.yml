@@ -100,7 +100,7 @@ jobs:
         # -- seven packages, gcc three times. Locally Docker's layer cache
         # keeps it, but a CI runner starts cold every time, so the cache is
         # exported to and restored from GitHub's cache backend. Without this
-        # every publish pays the better part of an hour. On master, one call
+        # every publish pays an hour and a half. On master, one call
         # builds both, so that the stage builds once.
         name: Build the worker and hybrid images
         if: contains(fromJSON('["master", "aurcache-server", "aurcache-worker"]'), steps.ref.outputs.build)

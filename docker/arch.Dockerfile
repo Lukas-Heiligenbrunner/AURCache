@@ -60,7 +60,11 @@ ARG AURCACHE_GIT_DIRTY=
 # even if there were. Building the images therefore needs an amd64 host; on
 # anything else this stage runs emulated and slowly rather than failing, which
 # is worth knowing before wondering why a build takes an hour.
-FROM --platform=linux/amd64 archlinux/archlinux:latest AS packager-base
+#
+# Pinned, because `latest` moves almost daily, and each move would build the
+# armv7 toolchain below again. Renovate proposes a new pin monthly. The
+# images themselves do not come from this stage, so they stay current.
+FROM --platform=linux/amd64 archlinux/archlinux:latest@sha256:29e904a2b9491102cd46bc28b3b3093d2f41eb1a92b07722e11e0cc5ac8b6c73 AS packager-base
 # The cache id carries the platform: a buildkit cache mount is keyed on its
 # target path, so without this the amd64 packager's x86_64 downloads land in
 # the very cache the arm64 and armv7 runtimes read from. That surfaces as
@@ -91,12 +95,13 @@ FROM packager-base AS toolchain-amd64
 FROM packager-base AS toolchain-arm64
 
 # armv7h's cross toolchain is not in any official repository, so it is built
-# from the AUR -- seven packages, gcc three times, the better part of an hour.
+# from the AUR -- seven packages, gcc three times, an hour and a half on four
+# cores.
 #
 # Deliberately *before* any source is copied in. Docker caches this layer and
 # only rebuilds it when the script itself changes, but only if no earlier layer
 # has been invalidated: put it after `COPY . /src` and every code change pays
-# the hour again. CI runners start cold, so the workflow feeds buildx a cache.
+# that again. CI runners start cold, so the workflow feeds buildx a cache.
 FROM packager-base AS toolchain-armv7
 # Point this at a pacman repository holding prebuilt cross-toolchain packages
 # and the bootstrap is skipped for whatever it carries -- an AURCache instance
