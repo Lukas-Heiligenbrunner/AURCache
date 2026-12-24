@@ -157,10 +157,13 @@ build_package() {
         git -C "$sandbox_dir" fetch --quiet origin
         git -C "$sandbox_dir" archive origin/master | tar -x -C "$BUILD_DIR/sandbox"
         (cd "$BUILD_DIR/sandbox" && PKGDEST=$BUILD_DIR/sandbox extra-x86_64-build)
-        # A glob, because the chroot's PKGEXT can differ from the host's.
+        # A glob, because the chroot's PKGEXT can differ from the host's. It also
+        # matches the signature and the namcap log, `<archive>-namcap.log`.
         local archive
         for archive in "$BUILD_DIR"/sandbox/*.pkg.tar*; do
-            if [[ -f $archive && $archive != *.sig ]]; then makechrootpkg_args+=(-I "$archive"); fi
+            if [[ -f $archive && $archive != *.sig && $archive != *.log ]]; then
+                makechrootpkg_args+=(-I "$archive")
+            fi
         done
         ((${#makechrootpkg_args[@]})) || die "the sandbox build left no package in $BUILD_DIR/sandbox"
     fi
