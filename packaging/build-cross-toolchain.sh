@@ -35,11 +35,10 @@ readonly REPO_NAME=${AURCACHE_TOOLCHAIN_REPO_NAME:-repo}
 
 if [[ -n $REPO_URL ]]; then
     printf '==> using prebuilt packages from %s where available\n' "$REPO_URL"
-    # TrustAll because these repositories are typically unsigned. That is the
-    # same trust already placed in the AUR fallback below, which fetches
-    # PKGBUILDs over HTTPS with no signature at all -- but it does mean the
-    # repository must be one you control.
-    printf '\n[%s]\nSigLevel = Optional TrustAll\nServer = %s\n' "$REPO_NAME" "$REPO_URL" \
+    # Never, because the repository can be unsigned, or signed with a key that
+    # pacman does not know here. Nothing then authenticates its packages, so it
+    # must be a repository that you control, on a network that you trust.
+    printf '\n[%s]\nSigLevel = Never\nServer = %s\n' "$REPO_NAME" "$REPO_URL" \
         | sudo tee -a /etc/pacman.conf >/dev/null
 fi
 # The image layer below can be weeks old, and the mirrors no longer have the

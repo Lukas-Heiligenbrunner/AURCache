@@ -105,8 +105,8 @@ FROM packager-base AS toolchain-arm64
 FROM packager-base AS toolchain-armv7
 # Point this at a pacman repository holding prebuilt cross-toolchain packages
 # and the bootstrap is skipped for whatever it carries -- an AURCache instance
-# serves nicely. Anything the repository lacks is still built from the AUR, so
-# an unset or unreachable value costs correctness nothing, only time.
+# serves nicely. Anything the repository lacks is still built from the AUR, but
+# a repository that pacman cannot reach fails the build.
 ARG AURCACHE_TOOLCHAIN_REPO=
 ENV AURCACHE_TOOLCHAIN_REPO=${AURCACHE_TOOLCHAIN_REPO}
 # The repository's section name, which decides the database file pacman asks
