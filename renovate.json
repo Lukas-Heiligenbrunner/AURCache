@@ -22,6 +22,12 @@
       "groupName": "wasm-bindgen"
     },
     {
+      "description": "The images' packager stage is pinned, because each move of its base builds the armv7 cross toolchain again. `latest` moves almost daily.",
+      "matchManagers": ["dockerfile"],
+      "matchPackageNames": ["archlinux/archlinux"],
+      "schedule": ["* * 1 * *"]
+    },
+    {
       "matchManagers": ["pub"],
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": "Dart (pub) non-major updates"

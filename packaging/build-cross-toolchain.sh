@@ -41,8 +41,10 @@ if [[ -n $REPO_URL ]]; then
     # repository must be one you control.
     printf '\n[%s]\nSigLevel = Optional TrustAll\nServer = %s\n' "$REPO_NAME" "$REPO_URL" \
         | sudo tee -a /etc/pacman.conf >/dev/null
-    sudo pacman -Sy --noconfirm
 fi
+# The image layer below can be weeks old, and the mirrors no longer have the
+# versions that its databases list.
+sudo pacman -Syu --noconfirm
 
 # Remove any installed package that `$1..` supersede.
 #
@@ -82,7 +84,14 @@ trap 'rm -rf "$work"' EXIT
 # is actually documented to win.
 export SRCDEST="$work/srcdest"
 mkdir -p "$SRCDEST"
-printf 'SRCDEST=%s\n' "$SRCDEST" >> "$HOME/.makepkg.conf"
+# makepkg runs `make` with one job unless it is told otherwise. LTO makes
+# the bootstrap compilers slower to build for no gain. The final gcc and glibc
+# ask for it in their PKGBUILDs, so they keep it.
+cat >> "$HOME/.makepkg.conf" <<EOF
+SRCDEST=$SRCDEST
+MAKEFLAGS=-j$(nproc)
+OPTIONS+=(!lto)
+EOF
 
 for pkg in "${PACKAGES[@]}"; do
     # Prefer the prebuilt package, qualified by repository so a same-named
@@ -174,8 +183,10 @@ for pkg in "${PACKAGES[@]}"; do
     # rate-limit: sourceware, GitHub, sourceforge, gnu.org, mpfr.org. A failure
     # here is far more often a refused connection than anything about the build,
     # and the already-downloaded sources make a second attempt cheap.
+    #
+    # The only check() in the chain is binutils', which ignores its result.
     attempt=1
-    until makepkg --syncdeps --noconfirm --needed --noprogressbar; do
+    until makepkg --nocheck --syncdeps --noconfirm --needed --noprogressbar; do
         if (( attempt >= 3 )); then
             printf 'aurcache: %s failed after %d attempts\n' "$pkg" "$attempt" >&2
             exit 1

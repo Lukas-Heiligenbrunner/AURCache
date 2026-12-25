@@ -31,10 +31,11 @@
 #   scripts/build-images.sh --push --tag v0.5.0 --tag latest docker.example.com
 #   scripts/build-images.sh --images worker --platforms linux/amd64 localhost:5000
 #
-# armv7 needs a cross toolchain that is not in Arch's repositories and takes
-# the better part of an hour to build from the AUR. Point `--toolchain-repo` at
-# a pacman repository that already has it -- an AURCache instance, for
-# example -- and that becomes a few seconds. See packaging/build-cross-toolchain.sh.
+# armv7 needs a cross toolchain that is not in Arch's repositories and takes an
+# hour and a half to build from the AUR on four cores. Point `--toolchain-repo`
+# at a pacman repository that already has it -- an AURCache instance, for
+# example -- and that becomes a few seconds. See
+# packaging/build-cross-toolchain.sh.
 #
 # The worker and hybrid images *build* the AURCache packages as a stage of their
 # own and then install them. `--packages-dir` keeps that work for the host too:
@@ -256,7 +257,7 @@ if sha=$(git rev-parse HEAD 2>/dev/null); then
 fi
 if (( packaged )) && [[ $platforms == *arm/v7* ]] && [[ -z $toolchain_repo ]]; then
     echo "note: building armv7 without --toolchain-repo; the cross toolchain is"
-    echo "      built from the AUR and takes roughly an hour the first time."
+    echo "      built from the AUR and can take over an hour the first time."
 fi
 
 # The worker and hybrid images build these as Arch packages; the server image

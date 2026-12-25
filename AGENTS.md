@@ -97,7 +97,7 @@ E2E_SKIP_BUILD=1 E2E_LEGS="restart stop" ./tests/e2e/topologies/kube/run.sh   # 
 
 # build (and push) the container images: server, worker, hybrid. Same thing the
 # publish workflow does. `--toolchain-repo` points armv7 at a pacman repository
-# that already has the cross toolchain, turning an hour into seconds.
+# that already has the cross toolchain, turning over an hour into seconds.
 ./scripts/build-images.sh <registry> --push --toolchain-repo 'http://host:8081/$arch'
 ./scripts/build-images.sh --images server --platforms linux/amd64 <registry>
 ./scripts/build-images.sh --packages-dir /tmp/pkgs <registry>   # also keep a host copy of the AURCache packages the images built (host arch; replayed from the build cache, not rebuilt)
