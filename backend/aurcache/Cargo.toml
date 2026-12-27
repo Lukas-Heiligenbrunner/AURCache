@@ -27,7 +27,7 @@ aurcache-utils = {path = "../aurcache-utils"}
 aurcache-activitylog = {path = "../aurcache-activitylog"}
 
 dotenvy = "0.15.7"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
 openssl = { version = "*", features = ["vendored"] }
