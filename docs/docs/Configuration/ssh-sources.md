@@ -161,8 +161,8 @@ host's new key.
 - **"Someone may be intercepting the connection"**: the host presented a key
   other than the ones recorded. Check with the host's owner before replacing
   the entry.
-- **"SSH sources need one built with libssh2"**: a native install links the
-  system's libgit2, and this one was built without SSH, or with its `exec`
+- **"SSH sources need one built with libssh2"**: a native install can link
+  the system's libgit2, and this one was built without SSH, or with its `exec`
   backend, which runs `ssh` and would bypass the server's key and its host-key
   checks. Arch's `libgit2` package is built with libssh2, and the container
   images carry their own.

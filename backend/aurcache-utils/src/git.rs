@@ -14,7 +14,7 @@ use crate::ssh::{Identity, SshAccess};
 const GIT_FEATURE_SSH: std::ffi::c_int = 1 << 2;
 
 unsafe extern "C" {
-    /// In libgit2 since 1.9, the oldest version that `libgit2-sys` 0.18 links.
+    /// In libgit2 since 1.9.
     fn git_libgit2_feature_backend(feature: std::ffi::c_int) -> *const std::ffi::c_char;
 }
 
@@ -23,7 +23,7 @@ unsafe extern "C" {
 /// Only its libssh2 backend calls the callbacks that hold the server's key
 /// and host-key checks: its `exec` backend runs `ssh`, which would skip
 /// both. The images link a vendored libgit2 built with libssh2; a native
-/// install links the system's.
+/// build links the system's when `libgit2-sys` accepts its version.
 #[must_use]
 pub fn ssh_unsupported() -> Option<String> {
     // SAFETY: reads how libgit2 was built, and returns a static string or
