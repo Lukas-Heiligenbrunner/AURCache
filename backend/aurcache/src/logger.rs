@@ -60,10 +60,16 @@ mod tests {
         }
     }
 
+    /// Held while a test's filter is installed. tracing caches for the whole
+    /// process whether an event is shown, and with two filters at once it can
+    /// cache the answer of the wrong one.
+    static ONE_FILTER: Mutex<()> = Mutex::new(());
+
     /// The targets of the events that `log_level` shows, out of a launch,
     /// a request, a Shield warning, a handler error, an info line of AURCache
     /// and a debug line of AURCache.
     fn shown(log_level: &str) -> Vec<String> {
+        let _guard = ONE_FILTER.lock().unwrap();
         let shown = Targets::default();
         let subscriber = registry().with(env_filter(log_level)).with(shown.clone());
         tracing::subscriber::with_default(subscriber, || {
