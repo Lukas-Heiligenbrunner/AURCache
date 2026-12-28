@@ -99,4 +99,4 @@ dioxus-ssr = "0.7.10"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 thirtyfour = "0.38.3"
 serde = "1.0.230"
-tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "time"] }

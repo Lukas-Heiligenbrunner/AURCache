@@ -76,7 +76,7 @@ cloned_instead_of_copied = "warn"
 aurcache-common = { version = "0.7", path = "aurcache-common", default-features = false }
 aurcache-client = { version = "0.7", path = "aurcache-client" }
 
-tokio = "1.55.0"
+tokio = "1.55.1"
 anyhow = "1.0.105"
 reqwest = "0.13.5"
 tracing = "0.1.45"
@@ -86,7 +86,7 @@ backon = "1.7.1"
 serde_json = "1.0.157"
 subtle = "2.6"
 sea-orm = { version = "2.0.4", features = ["sqlx-sqlite", "sqlx-postgres", "runtime-tokio-rustls", "macros", "with-bigdecimal"] }
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 tar = "0.4.47"
 utoipa = { version = "6.0.0", features = ["rocket_extras"] }
 tempfile = "3.27.0"
