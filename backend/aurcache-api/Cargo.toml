@@ -18,7 +18,7 @@ jiff = {workspace = true}
 
 aurcache-deps = {path = "../aurcache-deps"}
 
-rocket = { version = "0.5.4", features = ["mtls", "json"] }
+rocket = { version = "0.5.5", features = ["mtls", "json"] }
 rocket_oauth2 = "0.5.1"
 # For `tls::install_provider`, on the aws-lc-rs that reqwest already brings.
 rustls = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
