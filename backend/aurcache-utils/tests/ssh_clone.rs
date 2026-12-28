@@ -19,7 +19,8 @@ use aurcache_activitylog::activity_utils::ActivityLog;
 use aurcache_common::api::ssh::SshKey;
 use aurcache_utils::git::{Access, checkout_or_fetch_repo_ref, ls_remote};
 use aurcache_utils::ssh::{HostKeySource, KeySource, SshAccess};
-use ssh_key::rand_core::OsRng;
+use ssh_key::getrandom::SysRng;
+use ssh_key::rand_core::UnwrapErr;
 use ssh_key::{Algorithm, PrivateKey};
 
 /// A throwaway `sshd`, stopped when dropped.
@@ -209,7 +210,7 @@ fn a_package_source_is_cloned_over_ssh_with_the_servers_key() {
     assert!(ls_remote(&url, "HEAD", Access::Anonymous).is_err());
 
     // A changed host key stops libgit2, and the refusal keeps its reason.
-    let impostor = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let impostor = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
     let impostor = impostor.public_key().to_openssh().unwrap();
     std::fs::write(
         &known_hosts,

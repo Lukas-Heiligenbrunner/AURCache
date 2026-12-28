@@ -18,7 +18,7 @@ libc = "0.2.192"
 git2 = { version = "0.21.0", features = ["https", "ssh", "vendored-openssl"] }
 # The server's SSH key and the known_hosts format, in Rust: the server image
 # has no `ssh-keygen`.
-ssh-key = { version = "0.6.7", features = ["ed25519", "getrandom"] }
+ssh-key = { version = "0.7.1", features = ["ed25519", "getrandom"] }
 # Matching the hashed host names that `ssh-keyscan -H` writes.
 hmac = "0.13.0"
 sha1 = "0.11.0"
