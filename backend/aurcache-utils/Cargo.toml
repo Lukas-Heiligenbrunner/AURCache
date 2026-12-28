@@ -15,7 +15,7 @@ libc = "0.2.192"
 # server's SSH key can read; "vendored-openssl" builds OpenSSL from source so we don't
 # depend on a system OpenSSL dev package being present (incl. for cross
 # builds).
-git2 = { version = "0.21.0", features = ["https", "ssh", "vendored-openssl"] }
+git2 = { version = "0.22.0", features = ["https", "ssh", "vendored-openssl"] }
 # The server's SSH key and the known_hosts format, in Rust: the server image
 # has no `ssh-keygen`.
 ssh-key = { version = "0.6.7", features = ["ed25519", "getrandom"] }

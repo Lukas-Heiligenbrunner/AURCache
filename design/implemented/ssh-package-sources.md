@@ -27,7 +27,7 @@ libssh2 picks the host-key type.
 Everything rests on libgit2 calling our callbacks:
 
 - **The backend.** Only libssh2 calls them; libgit2's `exec` backend runs
-  `ssh` and calls neither. A native install links the system libgit2, so
+  `ssh` and calls neither. A native install can link the system libgit2, so
   `git::ssh_unsupported` asks `git_libgit2_feature_backend` at start and, for
   anything but libssh2, the server has no key and SSH sources are refused.
 - **The port.** The certificate callback is told the host but not the port, so
