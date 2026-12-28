@@ -16,7 +16,9 @@ use aurcache_common::api::ssh::SshKey;
 use aurcache_common::server_env::{AURCACHE_GIT_SSH_KEY, AURCACHE_SSH_KNOWN_HOSTS};
 use aurcache_common::source::SshRemote;
 use hmac::{KeyInit, Mac};
+use ssh_key::getrandom::SysRng;
 use ssh_key::known_hosts::{Entry, HostPatterns, Marker};
+use ssh_key::rand_core::UnwrapErr;
 use ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey};
 
 const KEY_FILE: &str = "id_ed25519";
@@ -290,7 +292,7 @@ fn write_public_half(path: &Path, key: &PublicKey) -> anyhow::Result<()> {
 /// Generate an ed25519 key at `path`, private to this user.
 fn generate(path: &Path) -> anyhow::Result<()> {
     create_private_dir(path)?;
-    let mut key = PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+    let mut key = PrivateKey::random(&mut UnwrapErr(SysRng), ssh_key::Algorithm::Ed25519)
         .context("generating an SSH key")?;
     key.set_comment(KEY_COMMENT);
     let private = key.to_openssh(LineEnding::LF)?;
@@ -354,6 +356,14 @@ impl HostKeys {
     /// the policy allows that.
     pub(crate) fn verify(&self, remote: &SshRemote, presented: &PublicKey) -> anyhow::Result<()> {
         let name = remote.known_hosts_name();
+        // Nothing here checks a certificate's signer, dates or names, and as
+        // a key it would not match a `@revoked` line for the key inside it.
+        if presented.key_data().is_certificate() {
+            bail!(
+                "{name} presented an SSH host certificate, which the server cannot check. Remove \
+                 `HostCertificate` from that host's sshd configuration, or use an HTTPS URL"
+            );
+        }
         let file = self.source.path();
         let fingerprint = presented.fingerprint(HashAlg::Sha256);
         let _guard = self
@@ -528,6 +538,7 @@ pub fn private_paths() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ssh_key::certificate::{Builder, CertType};
     use ssh_key::known_hosts::KnownHosts;
 
     const GITHUB_ED25519: &str =
@@ -538,7 +549,7 @@ mod tests {
     }
 
     fn random_key() -> PublicKey {
-        PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+        PrivateKey::random(&mut UnwrapErr(SysRng), ssh_key::Algorithm::Ed25519)
             .unwrap()
             .public_key()
             .clone()
@@ -691,6 +702,32 @@ mod tests {
         assert_eq!(entry.data["host"], "[git.example.com]:2222");
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         assert_eq!(entry.data["fingerprint"], fingerprint.as_str());
+    }
+
+    #[test]
+    fn a_host_certificate_is_refused_and_not_recorded() {
+        let mut rng = UnwrapErr(SysRng);
+        let authority = PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519).unwrap();
+        let mut builder =
+            Builder::new_with_random_nonce(&mut rng, random_key(), 0, u64::MAX).unwrap();
+        builder.cert_type(CertType::Host).unwrap();
+        builder.valid_principal("git.example.com").unwrap();
+        let certificate = builder.sign(&authority).unwrap();
+        // As the bytes that libgit2 hands over.
+        let presented = PublicKey::from_bytes(&certificate.to_bytes().unwrap()).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(KNOWN_HOSTS_FILE);
+        let hosts = HostKeys::new(
+            HostKeySource::TrustOnFirstUse(file.clone()),
+            ActivityLog::discarding(),
+        );
+        let error = hosts
+            .verify(&remote("git.example.com", None), &presented)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("host certificate"), "{error}");
+        assert!(!file.exists());
     }
 
     /// An operator's file is the whole list, and is never written to.
