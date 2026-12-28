@@ -256,8 +256,9 @@ Outside the hybrid image the worker is one program, `aurcache-worker-docker`,
 from the AUR package of that name. The package installs the program, the
 build agent and the `aurcache` user and directories, and no service unit:
 start it from a unit of your own, as a user that may use the engine's socket
-(`/var/run/docker.sock`, or the Unix socket `DOCKER_HOST` names). There is no
-image of it alone. It removes each build's directory with `rm`, from
+(`/var/run/docker.sock`, or the Unix socket `DOCKER_HOST` names). A Docker
+context is not followed. Podman 4.0 and 4.1 do not work: use 4.2 or later.
+There is no image of it alone. It removes each build's directory with `rm`, from
 coreutils, as its own user. What that leaves, usually what root in the build
 made its own, a container of the builder image empties as root, and `rm`
 then runs again.
