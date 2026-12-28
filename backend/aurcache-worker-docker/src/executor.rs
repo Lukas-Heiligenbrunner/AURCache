@@ -25,7 +25,8 @@ use bollard::Docker;
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{
     AttachContainerOptions, CreateContainerOptions, CreateImageOptions, InspectContainerOptions,
-    KillContainerOptions, StartContainerOptions, UploadToContainerOptions, WaitContainerOptions,
+    InspectImageOptions, KillContainerOptions, StartContainerOptions, UploadToContainerOptions,
+    WaitContainerOptions,
 };
 use futures::StreamExt;
 use std::path::{Path, PathBuf};
@@ -75,6 +76,17 @@ struct Target<'a> {
     dirs: &'a BuildDirs,
 }
 
+/// The URL of the engine's Unix socket: what `DOCKER_HOST` names, if that is
+/// a Unix socket, else Docker's default.
+///
+/// bollard's own default also follows the user's Docker context, which would
+/// let a personal setting choose the engine that builds packages.
+fn engine_socket(docker_host: Option<String>) -> String {
+    docker_host
+        .filter(|host| host.starts_with("unix://"))
+        .unwrap_or_else(|| "unix:///var/run/docker.sock".to_string())
+}
+
 impl DockerExecutor {
     /// Connect to the Docker daemon over the mounted socket, and find the
     /// agent builds are run with. `tag` names this worker in the names of
@@ -88,7 +100,7 @@ impl DockerExecutor {
                 agent::VARIABLE
             )
         })?;
-        let docker = Docker::connect_with_unix_defaults()?;
+        let docker = Docker::connect_with_host(&engine_socket(std::env::var("DOCKER_HOST").ok()))?;
         docker.ping().await.map_err(|e| {
             anyhow!(
                 "connection to the Docker socket failed: {e}\n\
@@ -156,7 +168,11 @@ impl DockerExecutor {
         // Without the image, the later failure is a bare "No such image" that
         // hides the real (TLS/auth/registry) cause — so fail here, with it.
         if let Some(e) = pull_error
-            && self.docker.inspect_image(&cfg.builder_image).await.is_err()
+            && self
+                .docker
+                .inspect_image(&cfg.builder_image, None::<InspectImageOptions>)
+                .await
+                .is_err()
         {
             return Err(e).context(format!(
                 "pulling {} failed and the image is not present locally",
@@ -516,7 +532,7 @@ impl Executor for DockerExecutor {
 
 #[cfg(test)]
 mod tests {
-    use super::{container_name, dir_name};
+    use super::{container_name, dir_name, engine_socket};
 
     /// Two workers on one engine and one `BUILD_ARTIFACT_DIR`, building the
     /// same build number of two servers, share neither name.
@@ -527,5 +543,15 @@ mod tests {
             "aurcache_build_0123456789abcdef_7"
         );
         assert_eq!(dir_name("0123456789abcdef", 7), "0123456789abcdef_7");
+    }
+
+    #[test]
+    fn only_a_unix_docker_host_replaces_the_default_socket() {
+        let socket = |host: &str| engine_socket(Some(host.to_string()));
+        assert_eq!(socket("unix:///run/podman.sock"), "unix:///run/podman.sock");
+        for ignored in ["", "tcp://localhost:2375", "ssh://host"] {
+            assert_eq!(socket(ignored), engine_socket(None));
+        }
+        assert_eq!(engine_socket(None), "unix:///var/run/docker.sock");
     }
 }
