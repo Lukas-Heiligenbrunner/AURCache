@@ -34,7 +34,7 @@ impl Identity {
                 .with_context(|| format!("reading {}", key_path.display()))?;
             KeyPair::from_pem(&pem).context("parsing persisted worker key")?
         } else {
-            let key = KeyPair::generate().context("generating worker key")?;
+            let key = aurcache_ca::generate_key().context("generating worker key")?;
             aurcache_common::fs::write_private(&key_path, key.serialize_pem().as_bytes())?;
             key
         };
@@ -144,6 +144,29 @@ mod tests {
         assert_eq!(
             identity.fingerprint, from_server,
             "the worker and the server derived different identities from one key"
+        );
+    }
+
+    #[test]
+    fn a_new_key_is_p384() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = Identity::load_or_create(dir.path()).unwrap();
+        assert_eq!(identity.key.algorithm(), &rcgen::PKCS_ECDSA_P384_SHA384);
+    }
+
+    /// A worker's fingerprint is its identity, so the worker keeps a persisted
+    /// key on another curve.
+    #[test]
+    fn a_persisted_p256_key_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        std::fs::write(dir.path().join(KEY_FILE), key.serialize_pem()).unwrap();
+
+        let identity = Identity::load_or_create(dir.path()).unwrap();
+        assert_eq!(identity.key_pem(), key.serialize_pem());
+        assert_eq!(
+            identity.fingerprint,
+            aurcache_ca::fingerprint_from_spki_der(&key.subject_public_key_info())
         );
     }
 

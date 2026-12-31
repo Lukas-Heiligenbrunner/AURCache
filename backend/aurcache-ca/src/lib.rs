@@ -11,7 +11,7 @@ use anyhow::{Context, anyhow};
 use aurcache_common::digest::sha256_hex;
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType, IsCa, Issuer,
-    KeyPair, KeyUsagePurpose, PublicKeyData,
+    KeyPair, KeyUsagePurpose, PKCS_ECDSA_P384_SHA384, PublicKeyData,
 };
 use std::path::{Path, PathBuf};
 use time::{Duration, OffsetDateTime};
@@ -29,6 +29,12 @@ const VALIDITY: Duration = Duration::days(3650);
 /// whose clock is a little behind accepts it.
 fn not_before() -> OffsetDateTime {
     OffsetDateTime::now_utc() - Duration::hours(1)
+}
+
+/// A new ECDSA P-384 key. NIST deprecates curves under 384 bits, and the
+/// default curve of rcgen can change in any release, so this names the curve.
+pub fn generate_key() -> Result<KeyPair, rcgen::Error> {
+    KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
 }
 
 /// Where the CA certificate is stored in `dir`.
@@ -177,7 +183,11 @@ impl Ca {
     }
 
     fn generate_ca() -> anyhow::Result<Self> {
-        let key = KeyPair::generate().context("generating CA key")?;
+        Self::self_signed(&generate_key().context("generating CA key")?)
+    }
+
+    /// A new CA, with a certificate that `key` signs.
+    fn self_signed(key: &KeyPair) -> anyhow::Result<Self> {
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params
@@ -186,7 +196,7 @@ impl Ca {
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.not_before = not_before();
         params.not_after = OffsetDateTime::now_utc() + VALIDITY;
-        let cert = params.self_signed(&key).context("self-signing CA")?;
+        let cert = params.self_signed(key).context("self-signing CA")?;
         Ok(Self {
             cert_pem: cert.pem(),
             key_pem: key.serialize_pem(),
@@ -239,7 +249,7 @@ impl Ca {
     /// Issue a server certificate for the given subject alt names, signed by the CA.
     pub fn issue_server_cert(&self, sans: Vec<String>) -> anyhow::Result<ServerCert> {
         let issuer = self.issuer()?;
-        let key = KeyPair::generate().context("generating server key")?;
+        let key = generate_key().context("generating server key")?;
         let mut params = CertificateParams::new(sans)?;
         params
             .distinguished_name
@@ -338,6 +348,7 @@ pub fn fingerprint_from_spki_der(spki_der: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::PKCS_ECDSA_P256_SHA256;
 
     /// SHA-256 fingerprint (hex, lowercase) of the public key in a certificate
     /// PEM, to check an issued certificate against the CSR it was signed from.
@@ -355,7 +366,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ca = Ca::load_or_create(dir.path()).unwrap();
 
-        let key = KeyPair::generate().unwrap();
+        let key = generate_key().unwrap();
         let params = CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
         let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
         let signed = ca.sign_worker_csr(&csr_pem, 365).unwrap();
@@ -373,7 +384,7 @@ mod tests {
         let old_dir = tempfile::tempdir().unwrap();
         let old_ca = Ca::load_or_create(old_dir.path()).unwrap();
 
-        let key = KeyPair::generate().unwrap();
+        let key = generate_key().unwrap();
         let params = CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
         let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
         let from_old = old_ca.sign_worker_csr(&csr_pem, 365).unwrap();
@@ -432,7 +443,7 @@ mod tests {
         let ca = Ca::load_or_create(dir.path()).unwrap();
 
         // Worker side: generate a keypair + CSR.
-        let key = KeyPair::generate().unwrap();
+        let key = generate_key().unwrap();
         let mut params = CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
         params
             .distinguished_name
@@ -457,7 +468,7 @@ mod tests {
         let ca = Ca::load_or_create(dir.path()).unwrap();
 
         let make_csr = || {
-            let key = KeyPair::generate().unwrap();
+            let key = generate_key().unwrap();
             let params = CertificateParams::new(vec!["w".to_string()]).unwrap();
             params.serialize_request(&key).unwrap().pem().unwrap()
         };
@@ -466,6 +477,51 @@ mod tests {
         let b = ca.sign_worker_csr(&make_csr(), 365).unwrap();
         assert_ne!(a.fingerprint, b.fingerprint);
         assert_ne!(a.cert_pem, b.cert_pem);
+    }
+
+    /// The algorithm of the key in `key_pem`.
+    fn key_algorithm(key_pem: &str) -> &'static rcgen::SignatureAlgorithm {
+        KeyPair::from_pem(key_pem).unwrap().algorithm()
+    }
+
+    #[test]
+    fn generated_keys_are_p384() {
+        let ca = Ca::generate_ca().unwrap();
+        let server = ca.issue_server_cert(vec!["localhost".to_string()]).unwrap();
+        assert_eq!(key_algorithm(&ca.key_pem), &PKCS_ECDSA_P384_SHA384);
+        assert_eq!(key_algorithm(&server.key_pem), &PKCS_ECDSA_P384_SHA384);
+    }
+
+    /// A CA and workers can hold P-256 keys, which nothing regenerates. A
+    /// persisted P-256 CA loads as it is. A CA on either curve signs a worker
+    /// key on either curve, and the worker keeps the fingerprint of its key.
+    #[test]
+    fn p256_and_p384_keys_work_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let p256 = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let persisted = Ca::self_signed(&p256).unwrap();
+        persisted.persist(dir.path()).unwrap();
+        let loaded = Ca::load_or_create(dir.path()).unwrap();
+        assert_eq!(loaded.cert_pem, persisted.cert_pem);
+        assert_eq!(loaded.key_pem, persisted.key_pem);
+        assert_eq!(key_algorithm(&loaded.key_pem), &PKCS_ECDSA_P256_SHA256);
+
+        let cas = [loaded, Ca::generate_ca().unwrap()];
+        for ca in &cas {
+            for algorithm in [&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384] {
+                let key = KeyPair::generate_for(algorithm).unwrap();
+                let params = CertificateParams::new(vec!["worker-1".to_string()]).unwrap();
+                let csr_pem = params.serialize_request(&key).unwrap().pem().unwrap();
+                let signed = ca.sign_worker_csr(&csr_pem, 365).unwrap();
+                assert!(ca.issued(&signed.cert_pem));
+                assert_eq!(
+                    signed.fingerprint,
+                    fingerprint_from_spki_der(&key.subject_public_key_info())
+                );
+            }
+            let server = ca.issue_server_cert(vec!["localhost".to_string()]).unwrap();
+            assert!(ca.issued(&server.cert_pem));
+        }
     }
 }
 

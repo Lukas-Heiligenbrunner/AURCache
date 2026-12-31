@@ -23,8 +23,8 @@ percent-encoding = "2.3.2"
 tokio-util = { version = "0.7.20", features = ["io"] }
 url = "2.5.9"
 aurcache-common = { path = "../aurcache-common", features = ["beneath"] }
-# Fingerprints, shared with the server so the two
-# cannot compute an identity differently.
+# The worker fingerprint that the server also computes, and the one place
+# that names the curve of new keys.
 aurcache-ca = { path = "../aurcache-ca" }
 
 [dev-dependencies]
