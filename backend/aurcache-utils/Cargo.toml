@@ -40,7 +40,7 @@ alpm-srcinfo = {workspace = true}
 alpm-pkgbuild = {workspace = true}
 alpm-types = "0.13.0"
 diffy = {workspace = true}
-lru = "0.19.2"
+lru = "0.19.4"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_with = "3.25.0"

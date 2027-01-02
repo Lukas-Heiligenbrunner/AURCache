@@ -52,13 +52,13 @@ dioxus-charts = "0.4"
 # through that glue, and no unit test loads it.
 wasm-bindgen = "=0.2.132"
 # The client's error type: only named to tell a 404 apart from other failures.
-anyhow = "1.0.105"
+anyhow = "1.0.107"
 # A log entry's payload, read for the entities a row's menu can narrow to.
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 # Awaiting the `Promise` the Clipboard API returns from `write_text`.
-wasm-bindgen-futures = "0.4.81"
+wasm-bindgen-futures = "0.4.82"
 # Wall clock, for "3h ago" on the builds list.
-js-sys = "0.3.108"
+js-sys = "0.3.109"
 # Joining requests so they overlap rather than queue: the two the package page
 # makes, and one per dependent when working out where a package's dependents
 # could go instead. `alloc` is what `join_all` needs -- the fixed-arity `join`
@@ -71,7 +71,7 @@ gloo-timers = { version = "0.4.1", features = ["futures"] }
 # Zero-copy dump upload: the file reader hands back `Bytes`, the signal holds
 # them, and the client streams them into the request body without copying.
 bytes = "1.12.2"
-web-sys = { version = "0.3.108", features = ["Clipboard", "Document", "Element", "EventTarget", "History", "Location", "MediaQueryList", "Navigator", "Storage", "Window"] }
+web-sys = { version = "0.3.109", features = ["Clipboard", "Document", "Element", "EventTarget", "History", "Location", "MediaQueryList", "Navigator", "Storage", "Window"] }
 
 [profile.release]
 opt-level = "z"
@@ -97,6 +97,6 @@ dioxus-ssr = "0.7.10"
 # --all-targets` would otherwise fail on a dependency no wasm build uses.
 # `tests/browser.rs` is gated the same way.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-thirtyfour = "0.38.3"
+thirtyfour = "0.38.4"
 serde = "1.0.230"
 tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "time"] }
