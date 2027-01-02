@@ -64,7 +64,7 @@ ARG AURCACHE_GIT_DIRTY=
 # Pinned, because `latest` moves almost daily, and each move would build the
 # armv7 toolchain below again. Renovate proposes a new pin monthly. The
 # images themselves do not come from this stage, so they stay current.
-FROM --platform=linux/amd64 archlinux/archlinux:latest@sha256:29e904a2b9491102cd46bc28b3b3093d2f41eb1a92b07722e11e0cc5ac8b6c73 AS packager-base
+FROM --platform=linux/amd64 archlinux/archlinux:latest@sha256:1aed91f98fc1cbbf557306c4f796f3f034469456ba7e4fd72e6ed53f36be2073 AS packager-base
 # The cache id carries the platform: a buildkit cache mount is keyed on its
 # target path, so without this the amd64 packager's x86_64 downloads land in
 # the very cache the arm64 and armv7 runtimes read from. That surfaces as
