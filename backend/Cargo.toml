@@ -77,13 +77,13 @@ aurcache-common = { version = "0.7", path = "aurcache-common", default-features 
 aurcache-client = { version = "0.7", path = "aurcache-client" }
 
 tokio = "1.55.1"
-anyhow = "1.0.105"
-reqwest = "0.13.5"
+anyhow = "1.0.107"
+reqwest = "0.13.6"
 tracing = "0.1.45"
-jiff = "1.1.1"
+jiff = "1.2.0"
 serde = "1.0.230"
 backon = "1.7.1"
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 subtle = "2.6"
 sea-orm = { version = "2.0.4", features = ["sqlx-sqlite", "sqlx-postgres", "runtime-tokio-rustls", "macros", "with-bigdecimal"] }
 flate2 = "1.2.0"
